@@ -3,6 +3,7 @@
 
 #include "types.hpp"
 #include "fs.hpp"
+#include "embed.hpp"
 
 #include <string>
 #include <string_view>
@@ -12,21 +13,23 @@
 #include <unordered_set>
 #include <iostream>
 
-namespace c {
+namespace hc {
 
     // ============================================================
     // module api { ... }
     // ============================================================
 
     static ModuleSource extract_module_api(
-        const std::string& code
+        const std::string& code,
+        const std::string& name
     )
     {
         constexpr std::string_view marker =
             "module api";
 
-        size_t pos =
+        const size_t marker_begin =
             code.find(marker);
+        size_t pos = marker_begin;
 
         // Un archivo también puede no tener API.
         if (pos == std::string::npos)
@@ -50,11 +53,12 @@ namespace c {
             code[pos] != '{'
         ) {
             std::cerr
-                << "expected '{' after 'module api'\n";
-
+                << "expected '{' after 'module api'\n"
+                << "on file " << name;
             throw 1;
         }
 
+        const size_t block_begin = pos;
         ++pos;
 
         size_t begin = pos;
@@ -68,19 +72,39 @@ namespace c {
                 --depth;
 
                 if (depth == 0) {
-                    return ModuleSource{
-                        code.substr(
+                    tc::String api_code = code.substr(
                             begin,
                             pos - begin
-                        ),
-                        code.substr(pos + 1)
+                        );
+                    if constexpr (DEBUG)
+                        std::cout
+                            << "Extracted module API <" << name << ">:\n"
+                            << api_code
+                            << "\n";
+
+                    std::string implementation = code;
+                    for (
+                        size_t index = marker_begin;
+                        index <= block_begin;
+                        ++index
+                    ) {
+                        if (implementation[index] != '\n')
+                            implementation[index] = ' ';
+                    }
+                    if (implementation[pos] != '\n')
+                        implementation[pos] = ' ';
+
+                    return ModuleSource{
+                        api_code,
+                        std::move(implementation)
                     };
                 }
             }
         }
 
         std::cerr
-            << "module api: '{' was not closed\n";
+            << "module api: '{' was not closed\n"
+            << "on file " << name;
 
         throw 1;
     }
@@ -142,10 +166,10 @@ namespace c {
         std::vector<std::string> imports;
 
         size_t pos = 0;
-
+        
         while (
             (pos = code.find("@import", pos))
-            != std::string::npos
+            != std::string::npos && ! tc::is_commented(code, pos)
         ) {
             pos += 7;
 
@@ -170,39 +194,30 @@ namespace c {
         const std::string& code
     )
     {
-        std::string result;
-
-        size_t begin = 0;
-        size_t pos = 0;
+        std::string result = code;
+        size_t search = 0;
 
         while (
-            (pos = code.find("@import", begin))
+            (search = result.find("@import", search))
             != std::string::npos
         ) {
-            result += code.substr(
-                begin,
-                pos - begin
-            );
-
-            pos += 7;
-
-            parse_import_name(
-                code,
-                pos
-            );
-
-            if (
-                pos < code.size() &&
-                code[pos] == ';'
-            ) {
-                ++pos;
+            if (tc::is_commented(result, search)) {
+                search += 7;
+                continue;
             }
 
-            begin = pos;
+            size_t end = search + 7;
+            parse_import_name(result, end);
+            if (end < result.size() && result[end] == ';')
+                ++end;
+
+            for (size_t index = search; index < end; ++index) {
+                if (result[index] != '\n')
+                    result[index] = ' ';
+            }
+
+            search = end;
         }
-
-        result += code.substr(begin);
-
         return result;
     }
 
@@ -244,7 +259,7 @@ namespace c {
             );
 
             if (line_end < api.size())
-                result += '\n';
+                result += ' ';
 
             pos =
                 line_end < api.size()
@@ -318,17 +333,19 @@ namespace c {
 
         try {
             filename =
-                c::module_path(
+                hc::module_path(
                     module_name,
                     importer
                 );
 
             std::string source =
-                c::read_file(filename);
+                hc::read_file(filename);
+            source = expand_embeds(std::move(source), filename);
 
             ModuleSource source_parts =
                 extract_module_api(
-                    source
+                    source,
+                    filename
                 );
 
             std::vector<std::string> imports =
@@ -421,14 +438,13 @@ namespace c {
             for (const LoadedModule& dependency : modules) {
                 if (dependency.name == imported) {
                     result += clean_api(dependency.api);
-                    result += '\n';
+                    result += ' ';
                     break;
                 }
             }
         }
 
         result += module.code;
-
         return result;
     }
 
@@ -437,10 +453,11 @@ namespace c {
     )
     {
         std::string source =
-            c::read_file(filename);
+            hc::read_file(filename);
+        source = expand_embeds(std::move(source), filename);
 
         ModuleSource source_parts =
-            extract_module_api(source);
+            extract_module_api(source, filename);
 
         std::vector<std::string> imports =
             get_imports(

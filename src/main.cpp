@@ -7,11 +7,44 @@
 #include "fs.hpp"
 #include "std.hpp"
 #include "stddef.hpp"
+#include "concat.hpp"
 #include "hctypes.hpp"
 #include <iostream>
 #include <filesystem>
 #include <cstring>
+#include <sstream>
 using namespace std::string_literals;
+
+//type modifiers
+//T*
+//T[]
+//T[*]
+//T[N]
+//T!
+bool is_type(const tc::Set<tc::String>& simple_types, tc::String type) {
+    if (simple_types.contains(type)) return true;
+
+    if (type.empty()) return false;
+
+    const char modifier = type.back();
+    if (modifier == '*' || modifier == '!')
+        return is_type(simple_types, type.substr(0, type.size() - 1));
+
+    if (modifier != ']') return false;
+
+    const size_t open_bracket = type.rfind('[');
+    if (open_bracket == tc::String::npos || open_bracket == 0) return false;
+
+    const tc::String size = type.substr(open_bracket + 1, type.size() - open_bracket - 2);
+    if (!size.empty() && size != "*") {
+        for (char digit : size) {
+            if (digit < '0' || digit > '9') return false;
+        }
+    }
+
+    return is_type(simple_types, type.substr(0, open_bracket));
+}
+
 int main(int argc, char** argv)
 {
     try {
@@ -23,8 +56,13 @@ int main(int argc, char** argv)
 
             return 1;
         }
+        if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+            std::cout << "version: " << VERSION << '\n';
+            return 0;
+        }
         bool is_combrobe_compilation = false;
         bool generate_object_file = false;
+        bool generate_cpps_files = false;
         std::vector<const char*> cppargs;
         if (argc >= 3) {
             for (size_t i = 2; i < argc; i++) {
@@ -33,8 +71,12 @@ int main(int argc, char** argv)
                     is_combrobe_compilation = true;
                     continue;
                 }
-                if (strcmp(s, "-c") == 0) {
+                if (strcmp(s, "--obj") == 0) {
                     generate_object_file = true;
+                    continue;
+                }
+                if (strcmp(s, "--cpp") == 0) {
+                    generate_cpps_files = true;
                     continue;
                 }
                 cppargs.push_back(s);
@@ -45,21 +87,16 @@ int main(int argc, char** argv)
             argv[1]
         );
         
-        std::vector<c::LoadedModule> modules =
-            c::process_modules(
+        std::vector<hc::LoadedModule> modules =
+            hc::process_modules(
                 input_path.string()
             );
         std::vector<std::filesystem::path> files;
         tc::Set<tc::String> types = {
-            "int",
-            "uint",
-            "float",
-            "bool",
-            "void",
-            "char"
+            "int", "uint", "bool", "float", "void", "char", "ubyte", "ibyte", "range"
         };
         for (
-            c::LoadedModule& mod : modules
+            hc::LoadedModule& mod : modules
         ) {
             tc::Source source;
 
@@ -68,13 +105,13 @@ int main(int argc, char** argv)
 
             source.source =
                 std::move(mod.code);
-            c::get_templates(source);
-            c::remove_templates(source);
-            c::get_types(source, types);
+            hc::get_templates(source);
+            hc::remove_templates(source);
             mod.code = std::move(source.source);
         }
+
         for (
-            c::LoadedModule& mod : modules
+            hc::LoadedModule& mod : modules
         ) {
             tc::Source source;
 
@@ -83,14 +120,30 @@ int main(int argc, char** argv)
 
             source.source =
                 std::move(mod.code);
+
+            hc::implement_templates(source, types);
             
-            c::remove_templates(source);
             mod.code = std::move(source.source);
-            c::get_types(source, types);
+        }
+
+        for (hc::LoadedModule& mod : modules) {
+            mod.code = hc::concat(mod.code);
+        }
+
+        for (hc::LoadedModule& mod : modules) {
+            hc::get_types({mod.filename, mod.code}, types);
+        }
+
+        for (hc::todo& todo : hc::todos()) {
+            if (todo.id != hc::todo_id::TYPE_ID) continue;
+            if (!todo()) {
+                std::cerr << "typeonly error on file: " << todo.args[0] << " argument: " << todo.args[1] << "\n";
+                throw 1;
+            }
         }
         
         for (
-            const c::LoadedModule& mod
+            const hc::LoadedModule& mod
             : modules
         ) {
             if constexpr (DEBUG)
@@ -99,25 +152,17 @@ int main(int argc, char** argv)
             tc::Source source;
 
             source.name =
-                mod.filename;
+                std::move(mod.filename);
 
             source.source =
-                mod.code;
-
-            c::implement_templates(source, types);
-            
-
+                std::move(mod.code);
+            if constexpr (DEBUG)
+                std::cout << "Compiling " << source.name << "...\n";
             tc::Opt<std::string> result =
-                c::compile(source, types);
+                hc::compile(source, types);
 
-            if (!result) {
-                std::cerr
-                    << "compilation failed for "
-                    << source.name
-                    << '\n';
-
+            if (!result)
                 return 1;
-            }
             if (is_combrobe_compilation) throw 0;
             if constexpr(DEBUG) {
                 std::cout << "=== MODULE ===\n";
@@ -134,11 +179,13 @@ int main(int argc, char** argv)
             std::filesystem::path name = std::filesystem::path{mod.filename}.stem();
             name += ".cpp";
             files.push_back(name);
-            c::write_file(name.string(), *result); 
+            hc::write_file(name.string(), *result); 
         }
-        c::write_file("std.tmp.cpp", stdcpp); 
-        c::write_file("std.tmp.hpp", stdhpp); 
-        std::string cmd = "g++ std.tmp.cpp";
+        hc::write_file("std.tmp.cpp", stdcpp); 
+        hc::write_file("std.tmp.hpp", stdhpp); 
+        if (generate_cpps_files)
+            return 0;
+        std::string cmd = "g++ std.tmp.cpp -std=c++23";
         for (auto file : files) {
             cmd += " " + file.string();
         }
@@ -147,9 +194,14 @@ int main(int argc, char** argv)
         }
         if (generate_object_file)
             cmd += " -c";
-        c::ProcessResult proc = c::shell(cmd);
+        hc::ProcessResult proc = hc::shell(cmd);
         if (proc.exit_code != 0) {
-            std::cerr << proc.stderr << '\n';
+            std::cerr
+                << "error[native]: generated C++ was rejected by the native compiler\n";
+            std::istringstream native_output(proc.stdout);
+            std::string diagnostic_line;
+            while (std::getline(native_output, diagnostic_line))
+                std::cerr << "  | " << diagnostic_line << '\n';
             throw 1;
         }
         

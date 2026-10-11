@@ -4,7 +4,9 @@
 #include "types.hpp"
 #include "../libs/transcode/transcode.hpp"
 #include <iostream>
-namespace c {
+
+bool is_type(const tc::Set<tc::String>& simple_types, tc::String type);
+namespace hc {
     Templates& templates() {
         static Templates templates;
         return templates;
@@ -238,10 +240,10 @@ namespace c {
 
         size_t end = *end_pos.this_to_idx() + 12;
 
-        source.source.erase(
-            begin,
-            end - begin
-        );
+        for (size_t index = begin; index < end; ++index) {
+            if (source.source[index] != '\n')
+                source.source[index] = ' ';
+        }
 
         ++removed;
 
@@ -344,17 +346,22 @@ namespace c {
 
             if (templ->is_type_only) {
                 todo to_do;
+                to_do.id = todo_id::TYPE_ID;
                 to_do.args.push_back(templ->name);
+                to_do.args.push_back("");
                 for(const std::string& s : args) {
                     to_do.args.push_back(s);
                 }
-                to_do.func = [&](const std::vector<std::string>& args) {
-                    for (size_t i = 1; i < args.size(); i++) {
-                        if (! types.contains(args[i])) 
+                to_do.func = [&](std::vector<std::string>& args) {
+                    for (size_t i = 2; i < args.size(); i++) {
+                        if (! is_type(types, args[i])) {
+                            args[1] = args[i];
                             return false;
+                        }
                     }
                     return true;
                 };
+                todos().push_back(to_do);
             }
 
             // Expandir template

@@ -1,13 +1,20 @@
 #ifndef PARSE_HPP
-#define PARSE_HPP 
+#define PARSE_HPP
 
 #include "../libs/transcode/transcode.hpp"
 #include "types.hpp"
-
-#include <vector>
+#include "diagnostics.hpp"
+#include "config.h"
+#include <cctype>
+#include <cstddef>
 #include <iostream>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
-namespace c {
+namespace hc {
+
     // ============================================================
     // PARSER
     // ============================================================
@@ -15,974 +22,1841 @@ namespace c {
     class Parser {
         const std::vector<Token>& tokens;
         std::unordered_set<tc::String>& types;
+        Diagnostics& diagnostics;
+
+        ParsedProgram program;
         size_t pos = 0;
+        bool invalid_type_request = false;
 
     public:
-        explicit Parser(
+
+        Parser(
             const std::vector<Token>& tokens,
-            std::unordered_set<tc::String>& types
+            std::unordered_set<tc::String>& types,
+            Diagnostics& diagnostics
         )
-            : tokens(tokens), types(types) {
+            : tokens(tokens),
+              types(types),
+              diagnostics(diagnostics) {
         }
 
-        tc::Opt<std::vector<std::unique_ptr<Decl>>> parse() {
-            std::vector<std::unique_ptr<Decl>> result;
 
+        tc::Opt<ParsedProgram> parse() {
             while (!check(TokenKind::End)) {
-                tc::Opt<std::unique_ptr<Decl>> decl =
-                    declaration();
-
-                if (!decl) {
-                    error("expected declaration");
+                if (!declaration() || invalid_type_request)
                     return tc::NullOpt;
-                }
-
-                result.push_back(std::move(*decl));
             }
-
-            return result;
+            if (diagnostics.has_errors())
+                return tc::NullOpt;
+            if constexpr (DEBUG)
+                std::cout << "Parsed " << program.declarations.size() << " declarations.\n";
+            return std::move(program);
         }
+
 
     private:
+
+        // ========================================================
+        // BASIC TOKEN HELPERS
+        // ========================================================
 
         const Token& current() const {
             return tokens[pos];
         }
 
+
+        const Token& previous() const {
+            return tokens[pos - 1];
+        }
+
+
         bool check(TokenKind kind) const {
             return current().kind == kind;
         }
+
+
+        bool check_next(TokenKind kind) const {
+            if (pos + 1 >= tokens.size())
+                return false;
+
+            return tokens[pos + 1].kind == kind;
+        }
+
+
+        const Token& advance() {
+            if (pos < tokens.size())
+                ++pos;
+
+            if (pos > 0)
+                program.current_position = previous().position;
+
+            return previous();
+        }
+
 
         bool match(TokenKind kind) {
             if (!check(kind))
                 return false;
 
-            ++pos;
+            advance();
             return true;
         }
 
-        bool expect(TokenKind kind) {
-            if (!match(kind)) {
-                error_expected(kind);
-                return false;
+
+        bool expect(
+            TokenKind kind,
+            const char* message
+        ) {
+            if (check(kind)) {
+                advance();
+                return true;
             }
 
-            return true;
+            error(message);
+            return false;
         }
+
 
         void error(const char* message) const {
-            std::cerr
-                << "parse error at token " << pos
-                << ": " << message
-                << " (got `" << current().text << "`)\n";
+            diagnostics.error(
+                "syntax",
+                std::string(message) + ", got `" + current().text + "`",
+                current().position
+            );
         }
 
-        void error_expected(TokenKind kind) const {
-            std::cerr
-                << "parse error at token " << pos
-                << ": expected "
-                << token_name(kind)
-                << ", got "
-                << token_name(current().kind)
-                << " (`" << current().text << "`)\n";
+
+        void error(const std::string& message) const {
+            error(message.c_str());
         }
 
-        static const char* token_name(TokenKind kind) {
-            switch (kind) {
-                case TokenKind::End:         return "end of file";
-                case TokenKind::Identifier:  return "identifier";
-                case TokenKind::Fn:          return "`fn`";
-                case TokenKind::Struct:      return "`struct`";
-                case TokenKind::CStruct:     return "`cstruct`";
-                case TokenKind::Typedef:     return "`typedef`";
-                case TokenKind::Enum:        return "`enum`";
-                case TokenKind::Defer:       return "`defer`";
-                case TokenKind::Cpp:         return "`@c++`";
-                case TokenKind::LParen:       return "`(`";
-                case TokenKind::RParen:       return "`)`";
-                case TokenKind::LBrace:       return "`{`";
-                case TokenKind::RBrace:       return "`}`";
-                case TokenKind::LBracket:     return "`[`";
-                case TokenKind::RBracket:     return "`]`";
-                case TokenKind::Semicolon:    return "`;`";
-                case TokenKind::Comma:        return "`,`";
-                case TokenKind::Colon:        return "`:`";
-                case TokenKind::Dot:          return "`.`";
-                case TokenKind::Arrow:        return "`->`";
-                case TokenKind::Star:         return "`*`";
-                case TokenKind::Plus:         return "`+`";
-                case TokenKind::Minus:        return "`-`";
-                case TokenKind::Slash:        return "`/`";
-                case TokenKind::Percent:      return "`%`";
-                case TokenKind::Equal:        return "`=`";
-                case TokenKind::EqualEqual:   return "`==`";
-                case TokenKind::NotEqual:     return "`!=`";
-                case TokenKind::Less:         return "`<`";
-                case TokenKind::LessEqual:    return "`<=`";
-                case TokenKind::Greater:      return "`>`";
-                case TokenKind::GreaterEqual: return "`>=`";
-                case TokenKind::LogicalOr:    return "`||`";
-                case TokenKind::LogicalAnd:   return "`&&`";
-                case TokenKind::BitOr:        return "`|`";
-                case TokenKind::BitXor:       return "`^`";
-                case TokenKind::BitAnd:       return "`&`";
-                case TokenKind::LogicalNot:   return "`!`";
-                case TokenKind::BitNot:       return "`~`";
-                case TokenKind::PlusEqual:    return "`+=`";
-                case TokenKind::MinusEqual:   return "`-=`";
-                case TokenKind::StarEqual:    return "`*=`";
-                case TokenKind::SlashEqual:   return "`/=`";
-                case TokenKind::PercentEqual: return "`%=`";
-                case TokenKind::PlusPlus:     return "`++`";
-                case TokenKind::MinusMinus:   return "`--`";
-                case TokenKind::Question:     return "`?`";
-                case TokenKind::Return:       return "`return`";
-                case TokenKind::Break:        return "`break`";
-                case TokenKind::Continue:     return "`continue`";
-                case TokenKind::If:           return "`if`";
-                case TokenKind::Else:         return "`else`";
-                case TokenKind::While:        return "`while`";
-                case TokenKind::Do:           return "`do`";
-                case TokenKind::For:          return "`for`";
-                case TokenKind::Make:         return "`make`";
-                case TokenKind::Integer:      return "integer";
-                case TokenKind::Float:        return "float";
-                case TokenKind::String:       return "string";
-                case TokenKind::Character:    return "character";
-                case TokenKind::True:         return "`true`";
-                case TokenKind::False:        return "`false`";
-                case TokenKind::Nullptr:      return "`nullptr`";
-            }
 
-            return "unknown token";
+        bool failed() const {
+            return check(TokenKind::End);
         }
 
-        tc::Opt<std::unique_ptr<Decl>> declaration() {
-            if (check(TokenKind::Fn))
-                return function();
 
-            if (check(TokenKind::Struct))
-                return structure(false);
+        // ========================================================
+        // IDENTIFIERS
+        // ========================================================
 
-            if (check(TokenKind::CStruct))
-                return structure(true);
-
-            if (check(TokenKind::Typedef))
-                return typedef_decl();
-
-            if (check(TokenKind::Enum))
-                return enumeration();
-
-            if (check(TokenKind::Cpp))
-                return cpp();
-
-            return tc::NullOpt;
+        bool is_identifier() const {
+            return check(TokenKind::Identifier);
         }
 
-        tc::Opt<tc::String> qualified_name() {
-            if (!check(TokenKind::Identifier)) {
-                error_expected(TokenKind::Identifier);
-                return tc::NullOpt;
+
+        tc::String identifier() {
+            if (!is_identifier()) {
+                error("expected identifier");
+                return {};
             }
 
             tc::String result = current().text;
-            ++pos;
+            advance();
+
+            return result;
+        }
+
+
+        tc::String expect_identifier(
+            const char* message
+        ) {
+            if (!is_identifier()) {
+                error(message);
+                return {};
+            }
+
+            tc::String result = current().text;
+            advance();
+
+            return result;
+        }
+
+
+        // ========================================================
+        // QUALIFIED NAMES
+        //
+        // foo
+        // foo:bar
+        // foo:bar:baz
+        // ========================================================
+
+        tc::String qualified_name() {
+            if (!is_identifier()) {
+                error("expected identifier");
+                return {};
+            }
+
+            tc::String result = current().text;
+            advance();
 
             while (match(TokenKind::Colon)) {
-                if (!check(TokenKind::Identifier)) {
-                    error_expected(TokenKind::Identifier);
-                    return tc::NullOpt;
+                if (!is_identifier()) {
+                    error("expected identifier after `:`");
+                    return {};
                 }
 
-                result += ':';
+                result += ":";
                 result += current().text;
-                ++pos;
+
+                advance();
             }
 
             return result;
         }
 
-        tc::Opt<std::unique_ptr<Decl>> function() {
-            ++pos;
 
-            tc::Opt<tc::String> optname = qualified_name();
+        // ========================================================
+        // DECLARATIONS
+        // ========================================================
 
-            if (!optname)
-                return tc::NullOpt;
+        bool declaration() {
+            switch (current().kind) {
 
-            tc::String name = *optname;
+                case TokenKind::Fn: {
+                    FunctionDecl fn = function();
 
-            if (!expect(TokenKind::LParen))
-                return tc::NullOpt;
+                    if (fn.name.empty() && failed())
+                        return false;
 
-            std::vector<Variable> params;
+                    program.declarations.push_back(
+                        std::move(fn)
+                    );
+
+                    return true;
+                }
+
+
+                case TokenKind::Struct:
+                    program.declarations.push_back(
+                        structure(false)
+                    );
+                    return true;
+
+
+                case TokenKind::CStruct:
+                    program.declarations.push_back(
+                        structure(true)
+                    );
+                    return true;
+
+
+                case TokenKind::Typedef:
+                    program.declarations.push_back(
+                        typedef_decl()
+                    );
+                    return true;
+
+                case TokenKind::ExternType:
+                    program.declarations.push_back(
+                        extern_type_decl()
+                    );
+                    return true;
+
+
+                case TokenKind::Enum:
+                    program.declarations.push_back(
+                        enumeration()
+                    );
+                    return true;
+
+
+                case TokenKind::Cpp:
+                    program.declarations.push_back(
+                        cpp_block()
+                    );
+                    return true;
+
+
+                default:
+                    error("expected declaration");
+                    return false;
+            }
+        }
+
+
+        // ========================================================
+        // FUNCTION
+        //
+        // fn foo(int x) int;
+        //
+        // fn foo(int x) int {
+        //     return x;
+        // }
+        // ========================================================
+
+        FunctionDecl function() {
+            FunctionDecl result;
+            result.position = current().position;
+
+            expect(
+                TokenKind::Fn,
+                "expected `fn`"
+            );
+
+            result.name = qualified_name();
+
+            if (!expect(
+                TokenKind::LParen,
+                "expected `(` after function name"
+            )) {
+                return result;
+            }
+
+
+            // ----------------------------------------------------
+            // Parameters
+            // ----------------------------------------------------
 
             if (!check(TokenKind::RParen)) {
                 while (true) {
-                    tc::Opt<Type> type = parse_type();
 
-                    if (!type)
-                        return tc::NullOpt;
+                    Type parameter_type = parse_type();
 
-                    if (!check(TokenKind::Identifier)) {
-                        error_expected(TokenKind::Identifier);
-                        return tc::NullOpt;
+                    if (parameter_type.name.empty() &&
+                        parameter_type.kind == Type::Kind::Named) {
+                        return result;
                     }
 
-                    tc::String param_name = current().text;
-                    ++pos;
+                    tc::String parameter_name =
+                        expect_identifier(
+                            "expected parameter name"
+                        );
 
-                    Variable parameter;
-                    parameter.type = std::move(*type);
-                    parameter.name = std::move(param_name);
+                    result.parameters.push_back({
+                        std::move(parameter_type),
+                        std::move(parameter_name)
+                    });
 
-                    params.push_back(std::move(parameter));
 
                     if (!match(TokenKind::Comma))
                         break;
+
+                    if (match(TokenKind::Ellipsis)) {
+                        result.variadic = true;
+                        break;
+                    }
                 }
             }
 
-            if (!expect(TokenKind::RParen))
-                return tc::NullOpt;
 
-            tc::Opt<Type> return_type = parse_type();
+            if (!expect(
+                TokenKind::RParen,
+                "expected `)` after parameters"
+            )) {
+                return result;
+            }
 
-            if (!return_type)
-                return tc::NullOpt;
+            if (result.variadic && result.parameters.empty()) {
+                error("a variadic function needs at least one named parameter");
+            }
 
-            std::unique_ptr<FunctionDecl> result =
-                std::make_unique<FunctionDecl>(
-                    std::move(name),
-                    std::move(*return_type)
-                );
 
-            result->parameters = std::move(params);
+            // ----------------------------------------------------
+            // Return type
+            // ----------------------------------------------------
+
+            result.return_type = parse_type();
+
+
+            // ----------------------------------------------------
+            // Declaration without body
+            //
+            // fn foo(...) int;
+            // ----------------------------------------------------
 
             if (match(TokenKind::Semicolon)) {
-                result->body = nullptr;
-                return std::unique_ptr<Decl>(std::move(result));
+                result.has_body = false;
+                result.body = 0;
+
+                return result;
             }
 
-            tc::Opt<std::unique_ptr<BlockStmt>> body =
-                block();
 
-            if (!body)
-                return tc::NullOpt;
+            // ----------------------------------------------------
+            // Function definition
+            //
+            // fn foo(...) int {
+            //     ...
+            // }
+            // ----------------------------------------------------
 
-            result->body = std::move(*body);
-
-            return std::unique_ptr<Decl>(std::move(result));
-        }
-
-        tc::Opt<std::unique_ptr<Decl>> structure(bool copyable) {
-            ++pos;
-
-            tc::Opt<tc::String> optname = qualified_name();
-
-            if (!optname)
-                return tc::NullOpt;
-
-            tc::String name = *optname;
-            types.insert(name);
-
-            if (!expect(TokenKind::LBrace))
-                return tc::NullOpt;
-
-            std::unique_ptr<StructDecl> result =
-                std::make_unique<StructDecl>(
-                    std::move(name),
-                    copyable
+            if (!check(TokenKind::LBrace)) {
+                error(
+                    "expected `;` or `{` after return type"
                 );
 
-            while (!check(TokenKind::RBrace)) {
-                tc::Opt<Type> type = parse_type();
+                return result;
+            }
 
-                if (!type)
-                    return tc::NullOpt;
+            result.body = block();
+            result.has_body = true;
 
-                if (!check(TokenKind::Identifier)) {
-                    error_expected(TokenKind::Identifier);
-                    return tc::NullOpt;
+            return result;
+        }
+
+
+        // ========================================================
+        // STRUCT / CSTRUCT
+        //
+        // struct Foo {
+        //     int x;
+        // };
+        //
+        // cstruct Foo {
+        //     int x;
+        // };
+        // ========================================================
+
+        StructDecl structure(bool copyable) {
+            StructDecl result;
+            result.position = current().position;
+
+            if (copyable)
+                expect(
+                    TokenKind::CStruct,
+                    "expected `cstruct`"
+                );
+            else
+                expect(
+                    TokenKind::Struct,
+                    "expected `struct`"
+                );
+
+
+            result.copyable = copyable;
+
+            result.name = qualified_name();
+
+
+            // Make the type visible while parsing its fields.
+            if (!result.name.empty())
+                types.insert(result.name);
+
+
+            if (!expect(
+                TokenKind::LBrace,
+                "expected `{` after struct name"
+            )) {
+                return result;
+            }
+
+
+            while (
+                !check(TokenKind::RBrace) &&
+                !check(TokenKind::End)
+            ) {
+                Type field_type = parse_type();
+
+                tc::String field_name =
+                    expect_identifier(
+                        "expected field name"
+                    );
+
+                result.fields.push_back({
+                    std::move(field_type),
+                    std::move(field_name)
+                });
+
+
+                if (!expect(
+                    TokenKind::Semicolon,
+                    "expected `;` after field"
+                )) {
+                    return result;
                 }
-
-                tc::String field_name = current().text;
-                ++pos;
-
-                if (!expect(TokenKind::Semicolon))
-                    return tc::NullOpt;
-
-                Variable field;
-                field.type = std::move(*type);
-                field.name = std::move(field_name);
-
-                result->fields.push_back(std::move(field));
             }
 
-            ++pos;
 
-            match(TokenKind::Semicolon);
-
-            return std::unique_ptr<Decl>(std::move(result));
-        }
-
-        tc::Opt<std::unique_ptr<Decl>> typedef_decl() {
-            ++pos;
-
-            tc::Opt<tc::String> optname = qualified_name();
-
-            if (!optname)
-                return tc::NullOpt;
-
-            tc::String name = *optname;
-            types.insert(name);
-
-            tc::Opt<Type> type = parse_type();
-
-            if (!type)
-                return tc::NullOpt;
-
-            if (!expect(TokenKind::Semicolon))
-                return tc::NullOpt;
-
-            std::unique_ptr<TypedefDecl> result =
-                std::make_unique<TypedefDecl>(
-                    std::move(name),
-                    std::move(*type)
-                );
-
-            return std::unique_ptr<Decl>(std::move(result));
-        }
-
-        tc::Opt<std::unique_ptr<Decl>> enumeration() {
-            ++pos;
-
-            tc::Opt<tc::String> optname = qualified_name();
-
-            if (!optname)
-                return tc::NullOpt;
-
-            tc::String name = *optname;
-            types.insert(name);
-
-            if (!expect(TokenKind::LBrace))
-                return tc::NullOpt;
-
-            std::unique_ptr<EnumDecl> result =
-                std::make_unique<EnumDecl>(
-                    std::move(name)
-                );
-
-            while (!check(TokenKind::RBrace)) {
-                if (!check(TokenKind::Identifier)) {
-                    error_expected(TokenKind::Identifier);
-                    return tc::NullOpt;
-                }
-
-                result->values.push_back(current().text);
-                ++pos;
-
-                if (!match(TokenKind::Comma))
-                    break;
-            }
-
-            if (!expect(TokenKind::RBrace))
-                return tc::NullOpt;
-
-            match(TokenKind::Semicolon);
-
-            return std::unique_ptr<Decl>(std::move(result));
-        }
-
-        tc::Opt<std::unique_ptr<Stmt>> defer() {
-            ++pos;
-
-            tc::Opt<std::unique_ptr<BlockStmt>> body =
-                block();
-
-            if (!body)
-                return tc::NullOpt;
-
-            std::unique_ptr<DeferStmt> result =
-                std::make_unique<DeferStmt>(
-                    std::move(*body)
-                );
-
-            return std::unique_ptr<Stmt>(std::move(result));
-        }
-
-        tc::Opt<std::unique_ptr<Decl>> cpp() {
-            tc::String code = current().text;
-            ++pos;
-
-            return std::unique_ptr<Decl>(
-                new Cpp{std::move(code)}
+            expect(
+                TokenKind::RBrace,
+                "expected `}` after struct"
             );
+
+
+            // Struct declarations themselves end in `;`.
+            match(TokenKind::Semicolon);
+
+            return result;
         }
 
-        tc::Opt<Type> parse_type() {
-            Type type;
 
-            tc::Opt<tc::String> name = qualified_name();
+        // ========================================================
+        // TYPEDEF
+        //
+        // typedef Nuevo Viejo;
+        //
+        // #C's syntax is:
+        //
+        // typedef NewName ExistingType;
+        // ========================================================
 
-            if (!name)
-                return tc::NullOpt;
+        TypedefDecl typedef_decl() {
+            TypedefDecl result;
+            result.position = current().position;
 
-            type = Type::named(std::move(*name));
+            expect(
+                TokenKind::Typedef,
+                "expected `typedef`"
+            );
+
+
+            tc::String new_name =
+                expect_identifier(
+                    "expected typedef name"
+                );
+
+
+            result.type = parse_type();
+            result.name = std::move(new_name);
+
+
+            if (!result.name.empty())
+                types.insert(result.name);
+
+
+            expect(
+                TokenKind::Semicolon,
+                "expected `;` after typedef"
+            );
+
+            return result;
+        }
+
+        ExternTypeDecl extern_type_decl() {
+            ExternTypeDecl result;
+            result.position = current().position;
+
+            expect(
+                TokenKind::ExternType,
+                "expected `extern_type`"
+            );
+
+            result.name = expect_identifier(
+                "expected external type name"
+            );
+
+            if (!result.name.empty())
+                types.insert(result.name);
+
+            if (!check(TokenKind::Semicolon)) {
+                while (
+                    !check(TokenKind::Semicolon) &&
+                    !check(TokenKind::End)
+                ) {
+                    const tc::String& spelling = current().text;
+                    const auto is_word_character = [](char character) {
+                        const unsigned char value =
+                            static_cast<unsigned char>(character);
+                        return std::isalnum(value) || character == '_';
+                    };
+                    if (
+                        !result.cpp_type.empty() &&
+                        !spelling.empty() &&
+                        is_word_character(result.cpp_type.back()) &&
+                        is_word_character(spelling.front())
+                    ) {
+                        result.cpp_type += ' ';
+                    }
+                    result.cpp_type += spelling;
+                    advance();
+                }
+            }
+
+            if (result.cpp_type.empty())
+                result.cpp_type = result.name;
+
+            expect(
+                TokenKind::Semicolon,
+                "expected `;` after extern_type declaration"
+            );
+
+            return result;
+        }
+
+
+        // ========================================================
+        // ENUM
+        //
+        // enum Foo {
+        //     A;
+        //     B;
+        // };
+        //
+        // Also accepts comma-separated values.
+        // ========================================================
+
+        EnumDecl enumeration() {
+            EnumDecl result;
+            result.position = current().position;
+
+            expect(
+                TokenKind::Enum,
+                "expected `enum`"
+            );
+
+            result.name = qualified_name();
+
+
+            if (!result.name.empty())
+                types.insert(result.name);
+
+
+            if (!expect(
+                TokenKind::LBrace,
+                "expected `{` after enum name"
+            )) {
+                return result;
+            }
+
+
+            while (
+                !check(TokenKind::RBrace) &&
+                !check(TokenKind::End)
+            ) {
+                tc::String value =
+                    qualified_name();
+
+                if (!value.empty())
+                    result.values.push_back(
+                        std::move(value)
+                    );
+
+
+                if (match(TokenKind::Comma))
+                    continue;
+
+                if (match(TokenKind::Semicolon))
+                    continue;
+
+                if (!check(TokenKind::RBrace)) {
+                    error(
+                        "expected `,`, `;`, or `}` after enum value"
+                    );
+
+                    return result;
+                }
+            }
+
+
+            expect(
+                TokenKind::RBrace,
+                "expected `}` after enum"
+            );
+
+            match(TokenKind::Semicolon);
+
+            return result;
+        }
+
+
+        // ========================================================
+        // C++
+        // ========================================================
+
+        Cpp cpp_block() {
+            Cpp result;
+
+            if (!check(TokenKind::Cpp)) {
+                error("expected C++ block");
+                return result;
+            }
+
+            result.code = current().text;
+            advance();
+
+            return result;
+        }
+
+
+        // ========================================================
+        // TYPES
+        //
+        // int
+        // uint
+        // Point
+        // math:Point
+        //
+        // int*
+        // int[]
+        // int[10]
+        // int!
+        // ========================================================
+
+        Type parse_type() {
+            if (match(TokenKind::Typeof)) {
+                Type result;
+                result.kind = Type::Kind::Typeof;
+
+                expect(
+                    TokenKind::LParen,
+                    "expected `(` after `typeof`"
+                );
+
+                result.expression = expression_parse();
+
+                expect(
+                    TokenKind::RParen,
+                    "expected `)` after `typeof` expression"
+                );
+
+                return result;
+            }
+            if (! looks_like_type()) {
+                error("a type was requested, but that is not it");
+                invalid_type_request = true;
+                return Type{};
+            }
+
+            tc::String name = qualified_name();
+
+            if (name.empty()) {
+                error("a type was requested, but that is not it");
+                invalid_type_request = true;
+                return Type{};
+            }
+
+
+            Type result = Type::named(
+                std::move(name)
+            );
+
+            if (
+                result.name == "fn_value" &&
+                match(TokenKind::LParen)
+            ) {
+                std::vector<Type> parameters;
+                if (!check(TokenKind::RParen)) {
+                    do {
+                        parameters.push_back(parse_type());
+                    } while (match(TokenKind::Comma));
+                }
+                expect(
+                    TokenKind::RParen,
+                    "expected `)` after function value parameter types"
+                );
+                Type return_type = parse_type();
+                return Type::function(
+                    std::move(parameters),
+                    std::move(return_type)
+                );
+            }
+
 
             while (true) {
+
+                // ------------------------------------------------
+                // Pointer
+                // ------------------------------------------------
+
                 if (match(TokenKind::Star)) {
-                    type = Type::pointer(std::move(type));
+                    result = Type::pointer(
+                        std::move(result)
+                    );
+
                     continue;
                 }
 
+
+                // ------------------------------------------------
+                // Slice
+                //
+                // int[]
+                // char[][]
+                // ------------------------------------------------
+
                 if (match(TokenKind::LBracket)) {
+
                     if (match(TokenKind::RBracket)) {
-                        type = Type::slice(std::move(type));
+                        result = Type::slice(
+                            std::move(result)
+                        );
+
                         continue;
                     }
 
-                    if (!check(TokenKind::Integer)) {
-                        error_expected(TokenKind::Integer);
-                        return tc::NullOpt;
-                    }
+                    // ------------------------------------------------
+                    // Cursor
+                    //
+                    // int[*]
+                    // ------------------------------------------------
 
-                    size_t size =
-                        std::strtoull(
-                            current().text.c_str(),
-                            nullptr,
-                            0
+                    if (check(TokenKind::Star)) {
+                        advance();
+
+                        if (!expect(
+                            TokenKind::RBracket,
+                            "expected `]` after `*`"
+                        )) {
+                            return result;
+                        }
+
+                        result = Type::cursor(
+                            std::move(result)
                         );
 
-                    ++pos;
+                        continue;
+                    }
 
-                    if (!expect(TokenKind::RBracket))
-                        return tc::NullOpt;
+                    // ------------------------------------------------
+                    // Array
+                    //
+                    // int[10]
+                    // ------------------------------------------------
 
-                    type = Type::array(
-                        std::move(type),
+                    if (!check(TokenKind::Integer)) {
+                        error(
+                            "expected array size or `]`"
+                        );
+
+                        return result;
+                    }
+
+                    const Token& size_token = current();
+
+                    size_t size = 0;
+
+                    try {
+                        size = std::stoull(
+                            std::string(size_token.text)
+                        );
+                    }
+                    catch (...) {
+                        error("invalid array size");
+                        return result;
+                    }
+
+                    advance();
+
+
+                    if (!expect(
+                        TokenKind::RBracket,
+                        "expected `]` after array size"
+                    )) {
+                        return result;
+                    }
+
+
+                    result = Type::array(
+                        std::move(result),
                         size
                     );
 
                     continue;
                 }
 
+
+                // ------------------------------------------------
+                // Constant
+                //
+                // T!
+                // ------------------------------------------------
+
                 if (match(TokenKind::LogicalNot)) {
-                    type = Type::constant(std::move(type));
+                    result = Type::constant(
+                        std::move(result)
+                    );
+
                     continue;
                 }
+
+                if (match(TokenKind::At)) {
+                    result = Type::atomic(
+                        std::move(result)
+                    );
+                    continue;
+                }
+
 
                 break;
             }
 
-            return type;
-        }
-
-        tc::Opt<std::unique_ptr<BlockStmt>> block() {
-            if (!expect(TokenKind::LBrace))
-                return tc::NullOpt;
-
-            std::unique_ptr<BlockStmt> result =
-                std::make_unique<BlockStmt>();
-
-            while (!check(TokenKind::RBrace)) {
-                if (check(TokenKind::End)) {
-                    error("unterminated block");
-                    return tc::NullOpt;
-                }
-
-                tc::Opt<std::unique_ptr<Stmt>> statement =
-                    statement_node();
-
-                if (!statement)
-                    return tc::NullOpt;
-
-                result->statements.push_back(
-                    std::move(*statement)
-                );
-            }
-
-            ++pos;
 
             return result;
         }
 
-        tc::Opt<std::unique_ptr<Stmt>> statement_node() {
-            if (check(TokenKind::LBrace)) {
-                tc::Opt<std::unique_ptr<BlockStmt>> b =
-                    block();
 
-                if (!b)
-                    return tc::NullOpt;
+        // ========================================================
+        // STATEMENTS
+        // ========================================================
 
-                return std::unique_ptr<Stmt>(std::move(*b));
+        NodeId statement() {
+
+            switch (current().kind) {
+
+                case TokenKind::LBrace:
+                    return block();
+
+
+                case TokenKind::Return:
+                    return return_statement();
+
+
+                case TokenKind::Break:
+                    return break_statement();
+
+
+                case TokenKind::Continue:
+                    return continue_statement();
+
+
+                case TokenKind::If:
+                    return if_statement();
+
+
+                case TokenKind::While:
+                    return while_statement();
+
+
+                case TokenKind::Do:
+                    return do_statement();
+
+
+                case TokenKind::For:
+                    return for_statement();
+
+
+                case TokenKind::Defer:
+                    return defer_statement();
+                case TokenKind::Send:
+                    return send_statement();
+                case TokenKind::Iter:
+                    return iter_statement();
+
+                default:
+                    break;
             }
 
-            if (match(TokenKind::Return)) {
-                std::unique_ptr<Expr> value;
 
-                if (!check(TokenKind::Semicolon))
-                    value = expression();
 
-                if (!expect(TokenKind::Semicolon))
-                    return tc::NullOpt;
 
-                return std::make_unique<ReturnStmt>(
-                    std::move(value)
-                );
-            }
-
-            if (match(TokenKind::Break)) {
-                if (!expect(TokenKind::Semicolon))
-                    return tc::NullOpt;
-
-                return std::make_unique<BreakStmt>();
-            }
-
-            if (match(TokenKind::Continue)) {
-                if (!expect(TokenKind::Semicolon))
-                    return tc::NullOpt;
-
-                return std::make_unique<ContinueStmt>();
-            }
-
-            if (check(TokenKind::If))
-                return if_statement();
-
-            if (check(TokenKind::While))
-                return while_statement();
-
-            if (check(TokenKind::Do))
-                return do_statement();
-
-            if (check(TokenKind::For))
-                return for_statement();
-            if (check(TokenKind::Defer))
-                return defer();
+            // ----------------------------------------------------
+            // Variable declaration
+            // ----------------------------------------------------
 
             if (looks_like_type()) {
-                size_t saved = pos;
+                return variable_declaration();
+            }
 
-                tc::Opt<Type> type = parse_type();
 
-                if (
-                    type &&
-                    check(TokenKind::Identifier)
-                ) {
-                    tc::String name = current().text;
-                    ++pos;
+            // ----------------------------------------------------
+            // Expression statement
+            // ----------------------------------------------------
 
-                    std::unique_ptr<Expr> initializer;
+            NodeId expression =
+                expression_parse();
 
-                    if (match(TokenKind::Equal))
-                        initializer = expression();
+            if (!expect(
+                TokenKind::Semicolon,
+                "expected `;` after expression"
+            )) {
+                return 0;
+            }
 
-                    if (!expect(TokenKind::Semicolon))
-                        return tc::NullOpt;
 
-                    return std::make_unique<VariableDeclStmt>(
-                        std::move(*type),
-                        std::move(name),
-                        std::move(initializer)
-                    );
+            return program.add_stmt(
+                ExprStmt{
+                    expression
                 }
-
-                pos = saved;
-            }
-
-            std::unique_ptr<Expr> expr = expression();
-
-            if (!expr) {
-                error("expected statement or expression");
-                return tc::NullOpt;
-            }
-
-            if (!expect(TokenKind::Semicolon))
-                return tc::NullOpt;
-
-            return std::make_unique<ExprStmt>(
-                std::move(expr)
             );
         }
 
-        bool looks_like_type() const {
-            if (!check(TokenKind::Identifier))
-                return false;
 
-            const tc::String& name = current().text;
+        // ========================================================
+        // BLOCK
+        // ========================================================
 
-            return types.contains(name);
-        }
+        NodeId block() {
+            expect(
+                TokenKind::LBrace,
+                "expected `{`"
+            );
 
-        tc::Opt<std::unique_ptr<Stmt>> if_statement() {
-            ++pos;
+            BlockStmt result;
 
-            if (!expect(TokenKind::LParen))
-                return tc::NullOpt;
 
-            std::unique_ptr<Expr> condition =
-                expression();
-
-            if (!condition) {
-                error("expected expression in if condition");
-                return tc::NullOpt;
-            }
-
-            if (!expect(TokenKind::RParen))
-                return tc::NullOpt;
-
-            tc::Opt<std::unique_ptr<Stmt>> then_branch =
-                statement_node();
-
-            if (!then_branch)
-                return tc::NullOpt;
-
-            std::unique_ptr<IfStmt> result =
-                std::make_unique<IfStmt>();
-
-            result->condition = std::move(condition);
-            result->then_branch = std::move(*then_branch);
-
-            if (match(TokenKind::Else)) {
-                tc::Opt<std::unique_ptr<Stmt>> else_branch =
-                    statement_node();
-
-                if (!else_branch)
-                    return tc::NullOpt;
-
-                result->else_branch =
-                    std::move(*else_branch);
-            }
-
-            return std::unique_ptr<Stmt>(std::move(result));
-        }
-
-        tc::Opt<std::unique_ptr<Stmt>> while_statement() {
-            ++pos;
-
-            if (!expect(TokenKind::LParen))
-                return tc::NullOpt;
-
-            std::unique_ptr<Expr> condition =
-                expression();
-
-            if (!condition) {
-                error("expected expression in while condition");
-                return tc::NullOpt;
-            }
-
-            if (!expect(TokenKind::RParen))
-                return tc::NullOpt;
-
-            tc::Opt<std::unique_ptr<Stmt>> body =
-                statement_node();
-
-            if (!body)
-                return tc::NullOpt;
-
-            std::unique_ptr<WhileStmt> result =
-                std::make_unique<WhileStmt>();
-
-            result->condition = std::move(condition);
-            result->body = std::move(*body);
-
-            return std::unique_ptr<Stmt>(std::move(result));
-        }
-
-        tc::Opt<std::unique_ptr<Stmt>> do_statement() {
-            ++pos;
-
-            tc::Opt<std::unique_ptr<Stmt>> body =
-                statement_node();
-
-            if (!body)
-                return tc::NullOpt;
-
-            if (!expect(TokenKind::While))
-                return tc::NullOpt;
-
-            if (!expect(TokenKind::LParen))
-                return tc::NullOpt;
-
-            std::unique_ptr<Expr> condition =
-                expression();
-
-            if (!condition) {
-                error("expected expression in do-while condition");
-                return tc::NullOpt;
-            }
-
-            if (!expect(TokenKind::RParen))
-                return tc::NullOpt;
-
-            if (!expect(TokenKind::Semicolon))
-                return tc::NullOpt;
-
-            std::unique_ptr<DoStmt> result =
-                std::make_unique<DoStmt>();
-
-            result->body = std::move(*body);
-            result->condition = std::move(condition);
-
-            return std::unique_ptr<Stmt>(std::move(result));
-        }
-
-        tc::Opt<std::unique_ptr<Stmt>> for_statement() {
-            ++pos;
-
-            if (!expect(TokenKind::LParen))
-                return tc::NullOpt;
-
-            std::unique_ptr<Stmt> initialization;
-
-            if (!check(TokenKind::Semicolon)) {
-                if (looks_like_type()) {
-                    tc::Opt<Type> type = parse_type();
-
-                    if (!type) {
-                        error("invalid type in for initialization");
-                        return tc::NullOpt;
-                    }
-
-                    if (!check(TokenKind::Identifier)) {
-                        error_expected(TokenKind::Identifier);
-                        return tc::NullOpt;
-                    }
-
-                    tc::String name = current().text;
-                    ++pos;
-
-                    std::unique_ptr<Expr> initializer;
-
-                    if (match(TokenKind::Equal))
-                        initializer = expression();
-
-                    initialization =
-                        std::make_unique<VariableDeclStmt>(
-                            std::move(*type),
-                            std::move(name),
-                            std::move(initializer)
-                        );
-                }
-                else {
-                    std::unique_ptr<Expr> expr =
-                        expression();
-
-                    if (!expr) {
-                        error("invalid for initialization");
-                        return tc::NullOpt;
-                    }
-
-                    initialization =
-                        std::make_unique<ExprStmt>(
-                            std::move(expr)
-                        );
-                }
-            }
-
-            if (!expect(TokenKind::Semicolon))
-                return tc::NullOpt;
-
-            std::unique_ptr<Expr> condition;
-
-            if (!check(TokenKind::Semicolon)) {
-                condition = expression();
-
-                if (!condition) {
-                    error("invalid for condition");
-                    return tc::NullOpt;
-                }
-            }
-
-            if (!expect(TokenKind::Semicolon))
-                return tc::NullOpt;
-
-            std::unique_ptr<Expr> increment;
-
-            if (!check(TokenKind::RParen)) {
-                increment = expression();
-
-                if (!increment) {
-                    error("invalid for increment");
-                    return tc::NullOpt;
-                }
-            }
-
-            if (!expect(TokenKind::RParen))
-                return tc::NullOpt;
-
-            tc::Opt<std::unique_ptr<Stmt>> body =
-                statement_node();
-
-            if (!body)
-                return tc::NullOpt;
-
-            std::unique_ptr<ForStmt> result =
-                std::make_unique<ForStmt>();
-
-            result->initialization =
-                std::move(initialization);
-
-            result->condition =
-                std::move(condition);
-
-            result->increment =
-                std::move(increment);
-
-            result->body =
-                std::move(*body);
-
-            return std::unique_ptr<Stmt>(std::move(result));
-        }
-
-        // --------------------------------------------------------
-        // Expressions
-        // --------------------------------------------------------
-
-        std::unique_ptr<Expr> expression() {
-            return assignment();
-        }
-
-        std::unique_ptr<Expr> assignment() {
-            std::unique_ptr<Expr> left =
-                conditional();
-
-            if (!left)
-                return nullptr;
-
-            if (
-                check(TokenKind::Equal) ||
-                check(TokenKind::PlusEqual) ||
-                check(TokenKind::MinusEqual) ||
-                check(TokenKind::StarEqual) ||
-                check(TokenKind::SlashEqual) ||
-                check(TokenKind::PercentEqual)
+            while (
+                !check(TokenKind::RBrace) &&
+                !check(TokenKind::End)
             ) {
-                TokenKind op = current().kind;
-                ++pos;
+                NodeId statement_id = statement();
 
-                std::unique_ptr<Expr> right =
-                    assignment();
-
-                if (!right) {
-                    error("expected expression after assignment operator");
-                    return nullptr;
-                }
-
-                return std::make_unique<BinaryExpr>(
-                    std::move(left),
-                    op,
-                    std::move(right)
+                result.statements.push_back(
+                    statement_id
                 );
             }
 
-            return left;
+
+            expect(
+                TokenKind::RBrace,
+                "expected `}`"
+            );
+
+
+            return program.add_stmt(
+                std::move(result)
+            );
         }
 
-        std::unique_ptr<Expr> conditional() {
-            std::unique_ptr<Expr> condition =
+
+        // ========================================================
+        // RETURN
+        // ========================================================
+
+        NodeId return_statement() {
+            expect(
+                TokenKind::Return,
+                "expected `return`"
+            );
+
+
+            if (match(TokenKind::Semicolon)) {
+                return program.add_stmt(
+                    ReturnStmt{}
+                );
+            }
+
+
+            NodeId value =
+                expression_parse();
+
+
+            expect(
+                TokenKind::Semicolon,
+                "expected `;` after return"
+            );
+
+
+            ReturnStmt result;
+
+            result.value = value;
+            result.has_value = true;
+
+            return program.add_stmt(
+                std::move(result)
+            );
+        }
+
+
+        // ========================================================
+        // BREAK
+        // ========================================================
+
+        NodeId break_statement() {
+            expect(
+                TokenKind::Break,
+                "expected `break`"
+            );
+
+            expect(
+                TokenKind::Semicolon,
+                "expected `;` after break"
+            );
+
+            return program.add_stmt(
+                BreakStmt{}
+            );
+        }
+
+
+        // ========================================================
+        // CONTINUE
+        // ========================================================
+
+        NodeId continue_statement() {
+            expect(
+                TokenKind::Continue,
+                "expected `continue`"
+            );
+
+            expect(
+                TokenKind::Semicolon,
+                "expected `;` after continue"
+            );
+
+            return program.add_stmt(
+                ContinueStmt{}
+            );
+        }
+
+
+        // ========================================================
+        // IF
+        //
+        // if (condition) {
+        // }
+        //
+        // if (condition) {
+        // } else {
+        // }
+        // ========================================================
+
+        NodeId if_statement() {
+            expect(
+                TokenKind::If,
+                "expected `if`"
+            );
+
+
+            expect(
+                TokenKind::LParen,
+                "expected `(` after if"
+            );
+
+
+            NodeId condition =
+                expression_parse();
+
+
+            expect(
+                TokenKind::RParen,
+                "expected `)` after condition"
+            );
+
+
+            NodeId then_branch =
+                statement();
+
+
+            IfStmt result;
+
+            result.condition = condition;
+            result.then_branch = then_branch;
+
+
+            if (match(TokenKind::Else)) {
+                result.else_branch =
+                    statement();
+
+                result.has_else = true;
+            }
+
+
+            return program.add_stmt(
+                std::move(result)
+            );
+        }
+
+
+        // ========================================================
+        // WHILE
+        // ========================================================
+
+        NodeId while_statement() {
+            expect(
+                TokenKind::While,
+                "expected `while`"
+            );
+
+
+            expect(
+                TokenKind::LParen,
+                "expected `(` after while"
+            );
+
+
+            NodeId condition =
+                expression_parse();
+
+
+            expect(
+                TokenKind::RParen,
+                "expected `)` after condition"
+            );
+
+
+            NodeId body =
+                statement();
+
+
+            return program.add_stmt(
+                WhileStmt{
+                    condition,
+                    body
+                }
+            );
+        }
+
+
+        // ========================================================
+        // DO WHILE
+        // ========================================================
+
+        NodeId do_statement() {
+            expect(
+                TokenKind::Do,
+                "expected `do`"
+            );
+
+
+            NodeId body =
+                statement();
+
+
+            expect(
+                TokenKind::While,
+                "expected `while` after do body"
+            );
+
+
+            expect(
+                TokenKind::LParen,
+                "expected `(` after while"
+            );
+
+
+            NodeId condition =
+                expression_parse();
+
+
+            expect(
+                TokenKind::RParen,
+                "expected `)` after condition"
+            );
+
+
+            expect(
+                TokenKind::Semicolon,
+                "expected `;` after do while"
+            );
+
+
+            return program.add_stmt(
+                DoStmt{
+                    body,
+                    condition
+                }
+            );
+        }
+
+        NodeId send_statement() {
+            expect(
+                TokenKind::Send,
+                "expected `send`"
+            );
+
+            SendStmt result;
+
+            // ----------------------------------------------------
+            // Function
+            //
+            // send foo ...
+            // send math:foo ...
+            // ----------------------------------------------------
+
+            result.message_function.name =
+                qualified_name();
+
+
+            if (result.message_function.name.empty())
+                return 0;
+
+
+            // ----------------------------------------------------
+            // Result
+            //
+            // send foo[result] ...
+            // ----------------------------------------------------
+
+            if (match(TokenKind::LBracket)) {
+
+                tc::String result_name =
+                    expect_identifier(
+                        "expected result variable name"
+                    );
+
+                result.result =
+                    NameExpr{
+                        std::move(result_name)
+                    };
+
+
+                if (!expect(
+                    TokenKind::RBracket,
+                    "expected `]` after result"
+                )) {
+                    return 0;
+                }
+            }
+
+
+            // ----------------------------------------------------
+            // Arguments
+            //
+            // send foo a, b, c;
+            // ----------------------------------------------------
+
+            if (check(TokenKind::Semicolon)) {
+                error(
+                    "expected argument after message function"
+                );
+
+                return 0;
+            }
+
+
+            while (true) {
+
+                result.args.push_back(
+                    expression_parse()
+                );
+
+
+                if (!match(TokenKind::Comma))
+                    break;
+            }
+
+
+            // ----------------------------------------------------
+            // End of statement
+            // ----------------------------------------------------
+
+            if (!expect(
+                TokenKind::Semicolon,
+                "expected `;` after send"
+            )) {
+                return 0;
+            }
+
+
+            return program.add_stmt(
+                std::move(result)
+            );
+        }
+
+        // ========================================================
+        // Iter
+        //
+        // iter (myslice on T[*] var) {
+        // }
+        // ========================================================
+
+        NodeId iter_statement() {
+            expect(
+                TokenKind::Iter,
+                "expected `iter`"
+            );
+
+            expect(
+                TokenKind::LParen,
+                "expected `(` after iter"
+            );
+
+            IterStmt result;
+            
+            result.iterable = expression_parse();
+
+            if (!expect(
+                TokenKind::On,
+                "expected `on` after iterable expression"
+            )) {
+                return 0;
+            }
+
+            Type var_type = parse_type();
+            if (!var_type.name.empty() && var_type.kind != Type::Kind::Cursor) {
+                error("expected valid cursor type after `on`");
+                return 0;
+            }
+
+            tc::String var_name = expect_identifier(
+                "expected variable name after cursor type"
+            );
+
+            VariableDeclStmt slice_variable;
+            slice_variable.type = std::move(var_type);
+            slice_variable.name = std::move(var_name);
+            NodeId slice_variable_id = program.add_stmt(
+                std::move(slice_variable)
+            );
+
+            result.cursor_variable = slice_variable_id;
+
+            expect(
+                TokenKind::RParen,
+                "expected `)` after iter"
+            );
+
+            result.body =
+                statement();
+
+            return program.add_stmt(
+                std::move(result)
+            );
+        }
+
+        // ========================================================
+        // FOR
+        //
+        // for (int i = 0; i < 10; i++) {
+        // }
+        // ========================================================
+
+        NodeId for_statement() {
+            expect(
+                TokenKind::For,
+                "expected `for`"
+            );
+
+
+            expect(
+                TokenKind::LParen,
+                "expected `(` after for"
+            );
+
+
+            ForStmt result;
+
+
+            // ----------------------------------------------------
+            // Initialization
+            // ----------------------------------------------------
+
+            if (!check(TokenKind::Semicolon)) {
+
+                if (looks_like_type()) {
+                    result.initialization =
+                        variable_declaration();
+
+                    result.has_initialization = true;
+                }
+                else {
+                    NodeId init_expr =
+                        expression_parse();
+
+                    expect(
+                        TokenKind::Semicolon,
+                        "expected `;` after for initialization"
+                    );
+
+                    result.initialization =
+                        program.add_stmt(
+                            ExprStmt{
+                                init_expr
+                            }
+                        );
+
+                    result.has_initialization = true;
+                }
+            }
+            else {
+                advance();
+            }
+
+
+            // ----------------------------------------------------
+            // Condition
+            // ----------------------------------------------------
+
+            if (!check(TokenKind::Semicolon)) {
+                result.condition =
+                    expression_parse();
+
+                result.has_condition = true;
+            }
+
+
+            expect(
+                TokenKind::Semicolon,
+                "expected `;` after for condition"
+            );
+
+
+            // ----------------------------------------------------
+            // Increment
+            // ----------------------------------------------------
+
+            if (!check(TokenKind::RParen)) {
+                result.increment =
+                    expression_parse();
+
+                result.has_increment = true;
+            }
+
+
+            expect(
+                TokenKind::RParen,
+                "expected `)` after for"
+            );
+
+
+            // ----------------------------------------------------
+            // Body
+            // ----------------------------------------------------
+
+            result.body =
+                statement();
+
+
+            return program.add_stmt(
+                std::move(result)
+            );
+        }
+
+
+        // ========================================================
+        // DEFER
+        //
+        // defer {
+        //     ...
+        // }
+        // ========================================================
+
+        NodeId defer_statement() {
+            expect(
+                TokenKind::Defer,
+                "expected `defer`"
+            );
+
+
+            NodeId body =
+                block();
+
+
+            return program.add_stmt(
+                DeferStmt{
+                    body
+                }
+            );
+        }
+
+
+        // ========================================================
+        // VARIABLE DECLARATION
+        //
+        // int x;
+        // int x = 10;
+        // ========================================================
+
+        NodeId variable_declaration() {
+            Type type = parse_type();
+
+            tc::String name =
+                expect_identifier(
+                    "expected variable name"
+                );
+
+
+            VariableDeclStmt result;
+
+            result.type = std::move(type);
+            result.name = std::move(name);
+
+
+            if (match(TokenKind::Equal)) {
+                result.initializer =
+                    expression_parse();
+
+                result.has_initializer = true;
+            }
+
+
+            expect(
+                TokenKind::Semicolon,
+                "expected `;` after variable declaration"
+            );
+
+
+            return program.add_stmt(
+                std::move(result)
+            );
+        }
+
+
+        // ========================================================
+        // TYPE DETECTION
+        //
+        // This is deliberately conservative.
+        // ========================================================
+
+        bool looks_like_type() {
+            if (check(TokenKind::Typeof))
+                return true;
+
+            if (!is_identifier())
+                return false;
+
+            size_t p = pos;
+
+            tc::String name = qualified_name();
+
+            pos = p;
+
+
+            // Built-in types
+            if (
+                name == "int" ||
+                name == "uint" ||
+                name == "float" ||
+                name == "bool" ||
+                name == "char" ||
+                name == "ubyte" ||
+                name == "ibyte" ||
+                name == "range" ||
+                name == "void"
+                || name == "va_list"
+            ) {
+                return true;
+            }
+
+            if (
+                name == "fn_value" &&
+                check_next(TokenKind::LParen)
+            ) {
+                return true;
+            }
+
+
+            // User-defined types
+            if (types.find(name) != types.end())
+                return true;
+
+
+            return false;
+        }
+
+
+        // ========================================================
+        // EXPRESSIONS
+        // ========================================================
+
+        NodeId expression_parse() {
+            return assignment();
+        }
+
+
+        // ========================================================
+        // CONDITIONAL
+        //
+        // a ? b : c
+        // ========================================================
+
+        NodeId conditional() {
+            NodeId condition =
                 logical_or();
 
-            if (!condition)
-                return nullptr;
 
             if (!match(TokenKind::Question))
                 return condition;
 
-            std::unique_ptr<Expr> when_true =
-                expression();
 
-            if (!when_true) {
-                error("expected expression after `?`");
-                return nullptr;
+            NodeId when_true =
+                expression_parse();
+
+
+            expect(
+                TokenKind::Colon,
+                "expected `:` in conditional expression"
+            );
+
+
+            NodeId when_false =
+                expression_parse();
+
+
+            return program.add_expr(
+                ConditionalExpr{
+                    condition,
+                    when_true,
+                    when_false
+                }
+            );
+        }
+
+
+        // ========================================================
+        // LOGICAL OR
+        // ========================================================
+
+        NodeId logical_or() {
+            NodeId left =
+                logical_and();
+
+
+            while (match(TokenKind::LogicalOr)) {
+                TokenKind op = previous().kind;
+
+                NodeId right =
+                    logical_and();
+
+
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
+                        op,
+                        right
+                    }
+                );
             }
 
-            if (!expect(TokenKind::Colon))
-                return nullptr;
 
-            std::unique_ptr<Expr> when_false =
-                conditional();
+            return left;
+        }
 
-            if (!when_false) {
-                error("expected expression after `:` in conditional");
-                return nullptr;
+
+        // ========================================================
+        // LOGICAL AND
+        // ========================================================
+
+        NodeId logical_and() {
+            NodeId left =
+                bitwise_or();
+
+
+            while (match(TokenKind::LogicalAnd)) {
+                TokenKind op = previous().kind;
+
+                NodeId right =
+                    bitwise_or();
+
+
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
+                        op,
+                        right
+                    }
+                );
             }
 
-            return std::make_unique<ConditionalExpr>(
-                std::move(condition),
-                std::move(when_true),
-                std::move(when_false)
-            );
+
+            return left;
         }
 
-        std::unique_ptr<Expr> logical_or() {
-            return binary_level(
-                &Parser::logical_and,
-                TokenKind::LogicalOr
-            );
+
+        // ========================================================
+        // BITWISE OR
+        // ========================================================
+
+        NodeId bitwise_or() {
+            NodeId left =
+                bitwise_xor();
+
+
+            while (match(TokenKind::BitOr)) {
+                TokenKind op = previous().kind;
+
+                NodeId right =
+                    bitwise_xor();
+
+
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
+                        op,
+                        right
+                    }
+                );
+            }
+
+
+            return left;
         }
 
-        std::unique_ptr<Expr> logical_and() {
-            return binary_level(
-                &Parser::bit_or,
-                TokenKind::LogicalAnd
-            );
+
+        // ========================================================
+        // BITWISE XOR
+        // ========================================================
+
+        NodeId bitwise_xor() {
+            NodeId left =
+                bitwise_and();
+
+
+            while (match(TokenKind::BitXor)) {
+                TokenKind op = previous().kind;
+
+                NodeId right =
+                    bitwise_and();
+
+
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
+                        op,
+                        right
+                    }
+                );
+            }
+
+
+            return left;
         }
 
-        std::unique_ptr<Expr> bit_or() {
-            return binary_level(
-                &Parser::bit_xor,
-                TokenKind::BitOr
-            );
+
+        // ========================================================
+        // BITWISE AND
+        // ========================================================
+
+        NodeId bitwise_and() {
+            NodeId left =
+                equality();
+
+
+            while (match(TokenKind::BitAnd)) {
+                TokenKind op = previous().kind;
+
+                NodeId right =
+                    equality();
+
+
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
+                        op,
+                        right
+                    }
+                );
+            }
+
+
+            return left;
         }
 
-        std::unique_ptr<Expr> bit_xor() {
-            return binary_level(
-                &Parser::bit_and,
-                TokenKind::BitXor
-            );
-        }
 
-        std::unique_ptr<Expr> bit_and() {
-            return binary_level(
-                &Parser::equality,
-                TokenKind::BitAnd
-            );
-        }
+        // ========================================================
+        // EQUALITY
+        // ========================================================
 
-        std::unique_ptr<Expr> equality() {
-            std::unique_ptr<Expr> left =
+        NodeId equality() {
+            NodeId left =
                 comparison();
+
 
             while (
                 check(TokenKind::EqualEqual) ||
                 check(TokenKind::NotEqual)
             ) {
                 TokenKind op = current().kind;
-                ++pos;
 
-                std::unique_ptr<Expr> right =
+                advance();
+
+                NodeId right =
                     comparison();
 
-                if (!right) {
-                    error("expected expression after equality operator");
-                    return nullptr;
-                }
 
-                left =
-                    std::make_unique<BinaryExpr>(
-                        std::move(left),
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
                         op,
-                        std::move(right)
-                    );
+                        right
+                    }
+                );
             }
+
 
             return left;
         }
 
-        std::unique_ptr<Expr> comparison() {
-            std::unique_ptr<Expr> left =
+
+        // ========================================================
+        // COMPARISON
+        // ========================================================
+
+        NodeId comparison() {
+            NodeId left =
                 additive();
+
 
             while (
                 check(TokenKind::Less) ||
@@ -991,60 +1865,70 @@ namespace c {
                 check(TokenKind::GreaterEqual)
             ) {
                 TokenKind op = current().kind;
-                ++pos;
 
-                std::unique_ptr<Expr> right =
+                advance();
+
+                NodeId right =
                     additive();
 
-                if (!right) {
-                    error("expected expression after comparison operator");
-                    return nullptr;
-                }
 
-                left =
-                    std::make_unique<BinaryExpr>(
-                        std::move(left),
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
                         op,
-                        std::move(right)
-                    );
+                        right
+                    }
+                );
             }
+
 
             return left;
         }
 
-        std::unique_ptr<Expr> additive() {
-            std::unique_ptr<Expr> left =
+
+        // ========================================================
+        // ADDITION
+        // ========================================================
+
+        NodeId additive() {
+            NodeId left =
                 multiplicative();
+
 
             while (
                 check(TokenKind::Plus) ||
                 check(TokenKind::Minus)
             ) {
                 TokenKind op = current().kind;
-                ++pos;
 
-                std::unique_ptr<Expr> right =
+                advance();
+
+                NodeId right =
                     multiplicative();
 
-                if (!right) {
-                    error("expected expression after additive operator");
-                    return nullptr;
-                }
 
-                left =
-                    std::make_unique<BinaryExpr>(
-                        std::move(left),
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
                         op,
-                        std::move(right)
-                    );
+                        right
+                    }
+                );
             }
+
 
             return left;
         }
 
-        std::unique_ptr<Expr> multiplicative() {
-            std::unique_ptr<Expr> left =
+
+        // ========================================================
+        // MULTIPLICATION
+        // ========================================================
+
+        NodeId multiplicative() {
+            NodeId left =
                 unary();
+
 
             while (
                 check(TokenKind::Star) ||
@@ -1052,300 +1936,594 @@ namespace c {
                 check(TokenKind::Percent)
             ) {
                 TokenKind op = current().kind;
-                ++pos;
 
-                std::unique_ptr<Expr> right =
+                advance();
+
+                NodeId right =
                     unary();
 
-                if (!right) {
-                    error("expected expression after multiplicative operator");
-                    return nullptr;
-                }
 
-                left =
-                    std::make_unique<BinaryExpr>(
-                        std::move(left),
+                left = program.add_expr(
+                    BinaryExpr{
+                        left,
                         op,
-                        std::move(right)
-                    );
+                        right
+                    }
+                );
             }
+
 
             return left;
         }
 
-        std::unique_ptr<Expr> unary() {
+
+        // ========================================================
+        // UNARY
+        // ========================================================
+
+        NodeId unary() {
             if (
                 check(TokenKind::Plus) ||
                 check(TokenKind::Minus) ||
                 check(TokenKind::LogicalNot) ||
                 check(TokenKind::BitNot) ||
-                check(TokenKind::Star) ||
                 check(TokenKind::BitAnd) ||
-                check(TokenKind::PlusPlus) ||
-                check(TokenKind::MinusMinus)
+                check(TokenKind::Star)
             ) {
                 TokenKind op = current().kind;
-                ++pos;
 
-                std::unique_ptr<Expr> operand =
+                advance();
+
+                NodeId operand =
                     unary();
 
-                if (!operand) {
-                    error("expected expression after unary operator");
-                    return nullptr;
-                }
 
-                return std::make_unique<UnaryExpr>(
-                    op,
-                    std::move(operand)
+                return program.add_expr(
+                    UnaryExpr{
+                        op,
+                        operand
+                    }
                 );
             }
+
 
             return postfix();
         }
 
-        std::unique_ptr<Expr> postfix() {
-            std::unique_ptr<Expr> result =
+
+        // ========================================================
+        // POSTFIX
+        // ========================================================
+
+        NodeId postfix() {
+            NodeId result =
                 primary();
 
-            if (!result)
-                return nullptr;
 
             while (true) {
+
+                // ------------------------------------------------
+                // Function call
+                // ------------------------------------------------
+
                 if (match(TokenKind::LParen)) {
-                    std::unique_ptr<CallExpr> call =
-                        std::make_unique<CallExpr>(
-                            std::move(result)
+
+                    const auto* callee_name =
+                        std::get_if<NameExpr>(&program.expr(result));
+
+                    if (
+                        callee_name != nullptr &&
+                        callee_name->name == "va_arg"
+                    ) {
+                        NodeId args =
+                            expression_parse();
+
+                        expect(
+                            TokenKind::Comma,
+                            "expected `,` before `va_arg` type"
                         );
+
+                        Type type =
+                            parse_type();
+
+                        expect(
+                            TokenKind::RParen,
+                            "expected `)` after `va_arg` type"
+                        );
+
+                        result = program.add_expr(
+                            VaArgExpr{
+                                args,
+                                std::move(type)
+                            }
+                        );
+
+                        continue;
+                    }
+
+                    std::vector<NodeId> args;
+
 
                     if (!check(TokenKind::RParen)) {
                         while (true) {
-                            std::unique_ptr<Expr> arg =
-                                expression();
 
-                            if (!arg) {
-                                error("invalid function argument");
-                                return nullptr;
-                            }
-
-                            call->args.push_back(
-                                std::move(arg)
+                            args.push_back(
+                                expression_parse()
                             );
+
 
                             if (!match(TokenKind::Comma))
                                 break;
                         }
                     }
 
-                    if (!expect(TokenKind::RParen))
-                        return nullptr;
 
-                    result = std::move(call);
+                    expect(
+                        TokenKind::RParen,
+                        "expected `)` after arguments"
+                    );
+
+
+                    result = program.add_expr(
+                        CallExpr{
+                            result,
+                            std::move(args)
+                        }
+                    );
+
                     continue;
                 }
+
+
+                // ------------------------------------------------
+                // Index
+                // ------------------------------------------------
 
                 if (match(TokenKind::LBracket)) {
-                    std::unique_ptr<Expr> index =
-                        expression();
+                    NodeId index =
+                        expression_parse();
 
-                    if (!index) {
-                        error("invalid index expression");
-                        return nullptr;
-                    }
 
-                    if (!expect(TokenKind::RBracket))
-                        return nullptr;
+                    expect(
+                        TokenKind::RBracket,
+                        "expected `]` after index"
+                    );
 
-                    result =
-                        std::make_unique<IndexExpr>(
-                            std::move(result),
-                            std::move(index)
-                        );
 
-                    continue;
-                }
-
-                if (match(TokenKind::Dot)) {
-                    if (!check(TokenKind::Identifier)) {
-                        error_expected(TokenKind::Identifier);
-                        return nullptr;
-                    }
-
-                    tc::String member = current().text;
-                    ++pos;
-
-                    result =
-                        std::make_unique<MemberExpr>(
-                            std::move(result),
-                            std::move(member),
-                            false
-                        );
+                    result = program.add_expr(
+                        IndexExpr{
+                            result,
+                            index
+                        }
+                    );
 
                     continue;
                 }
 
-                if (match(TokenKind::Arrow)) {
-                    if (!check(TokenKind::Identifier)) {
-                        error_expected(TokenKind::Identifier);
-                        return nullptr;
-                    }
 
-                    tc::String member = current().text;
-                    ++pos;
-
-                    result =
-                        std::make_unique<MemberExpr>(
-                            std::move(result),
-                            std::move(member),
-                            true
-                        );
-
-                    continue;
-                }
+                // ------------------------------------------------
+                // Member
+                // ------------------------------------------------
 
                 if (
-                    match(TokenKind::PlusPlus) ||
-                    match(TokenKind::MinusMinus)
+                    check(TokenKind::Dot) ||
+                    check(TokenKind::Arrow)
                 ) {
-                    TokenKind op =
-                        tokens[pos - 1].kind;
+                    const bool arrow =
+                        check(TokenKind::Arrow);
 
-                    result =
-                        std::make_unique<UnaryExpr>(
-                            op,
-                            std::move(result)
+                    advance();
+
+
+                    tc::String member =
+                        expect_identifier(
+                            "expected member name"
                         );
+
+
+                    result = program.add_expr(
+                        MemberExpr{
+                            result,
+                            std::move(member),
+                            arrow
+                        }
+                    );
 
                     continue;
                 }
+
+
+                // ------------------------------------------------
+                // Postfix ++ / --
+                // ------------------------------------------------
+
+                if (
+                    check(TokenKind::PlusPlus) ||
+                    check(TokenKind::MinusMinus)
+                ) {
+                    TokenKind op =
+                        current().kind;
+
+                    advance();
+
+
+                    result = program.add_expr(
+                        UnaryExpr{
+                            op,
+                            result
+                        }
+                    );
+
+                    continue;
+                }
+
 
                 break;
             }
 
+
             return result;
         }
 
-        std::unique_ptr<Expr> primary() {
+
+        // ========================================================
+        // PRIMARY
+        // ========================================================
+
+        NodeId primary() {
+
+            // ----------------------------------------------------
+            // sizeof(Type) / alignof(Type)
+            // ----------------------------------------------------
+
+            if (
+                check(TokenKind::Sizeof) ||
+                check(TokenKind::Alignof)
+            ) {
+                const bool is_size =
+                    check(TokenKind::Sizeof);
+                bool have_parents = false;
+                advance();
+
+                if (check(TokenKind::LParen)) {
+                    advance();
+                    have_parents = true;
+                }
+
+                Type type =
+                    parse_type();
+                if (have_parents)
+                    expect(
+                        TokenKind::RParen,
+                        is_size
+                                ? "expected `)` after `sizeof`(type"
+                                : "expected `)` after `alignof`(type"
+                    );
+
+                return program.add_expr(
+                    InfoExpr{
+                        is_size,
+                        std::move(type)
+                    }
+                );
+            }
+
+            // ----------------------------------------------------
+            // Integer / float / string / character
+            // ----------------------------------------------------
+
             if (
                 check(TokenKind::Integer) ||
                 check(TokenKind::Float) ||
-                check(TokenKind::String) ||
                 check(TokenKind::Character) ||
                 check(TokenKind::True) ||
                 check(TokenKind::False) ||
                 check(TokenKind::Nullptr)
             ) {
-                tc::String value = current().text;
-                ++pos;
+                tc::String value =
+                    current().text;
 
-                return std::make_unique<LiteralExpr>(
-                    std::move(value)
-                );
-            }
+                advance();
 
-            if (match(TokenKind::Make)) {
-                tc::Opt<Type> type = parse_type();
 
-                if (!type) {
-                    error("expected type after `make`");
-                    return nullptr;
-                }
-
-                if (!expect(TokenKind::LBrace))
-                    return nullptr;
-
-                std::vector<std::unique_ptr<Expr>> args;
-
-                if (!check(TokenKind::RBrace)) {
-                    while (true) {
-                        std::unique_ptr<Expr> arg =
-                            expression();
-
-                        if (!arg) {
-                            error("invalid argument in `make`");
-                            return nullptr;
-                        }
-
-                        args.push_back(std::move(arg));
-
-                        if (!match(TokenKind::Comma))
-                            break;
-                    }
-                }
-
-                if (!expect(TokenKind::RBrace))
-                    return nullptr;
-
-                return std::unique_ptr<Expr>(
-                    new MakeExpr{
-                        std::move(*type),
-                        std::move(args)
+                return program.add_expr(
+                    LiteralExpr{
+                        std::move(value)
                     }
                 );
             }
 
-            if (check(TokenKind::Identifier)) {
-                tc::Opt<tc::String> name = qualified_name();
+            if (check(TokenKind::String)) {
+                tc::String value =
+                    current().text;
 
-                if (!name)
-                    return nullptr;
+                advance();
 
-                return std::make_unique<NameExpr>(
-                    std::move(*name)
+                size_t length = 0;
+                // Remove scape sequences from the string literal to get the actual length
+                for (size_t i = 1; i < value.size() - 1; ++i) {
+                    if (value[i] == '\\' && i + 1 < value.size() - 1) {
+                        // Skip the escape character and the next character
+                        ++i;
+                    }
+                    ++length;
+                }
+
+                return program.add_expr(
+                    StringLiteralExpr{
+                        std::move(value),
+                        length // Use the calculated length
+                    }
                 );
             }
+
+
+            // ----------------------------------------------------
+            // Parentheses
+            // ----------------------------------------------------
 
             if (match(TokenKind::LParen)) {
-                std::unique_ptr<Expr> result =
-                    expression();
+                NodeId result =
+                    expression_parse();
 
-                if (!result) {
-                    error("expected expression after `(`");
-                    return nullptr;
-                }
 
-                if (!expect(TokenKind::RParen))
-                    return nullptr;
+                expect(
+                    TokenKind::RParen,
+                    "expected `)`"
+                );
+
 
                 return result;
             }
 
+
+            // ----------------------------------------------------
+            // make Type{...}
+            // ----------------------------------------------------
+
+            if (match(TokenKind::Make))
+                return make_expression();
+
+            if (match(TokenKind::ArrayLiteral))
+                return array_literal_expression();
+
+            // ----------------------------------------------------
+            // cast Type{expression}
+            // ----------------------------------------------------
+            if (match(TokenKind::Cast)) {
+                Type type = parse_type();
+
+                expect(
+                    TokenKind::LBrace,
+                    "expected `{` after cast type"
+                );
+
+                NodeId expression =
+                    expression_parse();
+
+                expect(
+                    TokenKind::RBrace,
+                    "expected `}` after cast expression"
+                );
+
+                return program.add_expr(
+                    CastExpr{
+                        std::move(type),
+                        expression
+                    }
+                );
+            }
+
+            // ----------------------------------------------------
+            // Identifier / qualified name
+            // ----------------------------------------------------
+
+            if (is_identifier()) {
+                tc::String name =
+                    qualified_name();
+
+
+                return program.add_expr(
+                    NameExpr{
+                        std::move(name)
+                    }
+                );
+            }
+
+
             error("expected expression");
-            return nullptr;
+
+            // Keep the parser moving enough for error reporting.
+            advance();
+
+            return program.add_expr(
+                LiteralExpr{
+                    "0"
+                }
+            );
         }
 
-        using BinaryParser =
-            std::unique_ptr<Expr> (Parser::*)();
+        NodeId assignment() {
+            NodeId left = logical_or();
 
-        std::unique_ptr<Expr> binary_level(
-            BinaryParser next,
-            TokenKind op
-        ) {
-            std::unique_ptr<Expr> left =
-                (this->*next)();
+            if (match(TokenKind::Equal)) {
+                NodeId right = assignment();
 
-            while (check(op)) {
-                ++pos;
+                BinaryExpr expr;
+                expr.left = left;
+                expr.op = TokenKind::Equal;
+                expr.right = right;
 
-                std::unique_ptr<Expr> right =
-                    (this->*next)();
+                return program.add_expr(std::move(expr));
+            }
 
-                if (!right) {
-                    error("expected expression after binary operator");
-                    return nullptr;
-                }
+            if (match(TokenKind::PlusEqual)) {
+                NodeId right = assignment();
 
-                left =
-                    std::make_unique<BinaryExpr>(
-                        std::move(left),
-                        op,
-                        std::move(right)
-                    );
+                BinaryExpr expr;
+                expr.left = left;
+                expr.op = TokenKind::PlusEqual;
+                expr.right = right;
+
+                return program.add_expr(std::move(expr));
+            }
+
+            if (match(TokenKind::MinusEqual)) {
+                NodeId right = assignment();
+
+                BinaryExpr expr;
+                expr.left = left;
+                expr.op = TokenKind::MinusEqual;
+                expr.right = right;
+
+                return program.add_expr(std::move(expr));
+            }
+
+            if (match(TokenKind::StarEqual)) {
+                NodeId right = assignment();
+
+                BinaryExpr expr;
+                expr.left = left;
+                expr.op = TokenKind::StarEqual;
+                expr.right = right;
+
+                return program.add_expr(std::move(expr));
+            }
+
+            if (match(TokenKind::SlashEqual)) {
+                NodeId right = assignment();
+
+                BinaryExpr expr;
+                expr.left = left;
+                expr.op = TokenKind::SlashEqual;
+                expr.right = right;
+
+                return program.add_expr(std::move(expr));
+            }
+
+            if (match(TokenKind::PercentEqual)) {
+                NodeId right = assignment();
+
+                BinaryExpr expr;
+                expr.left = left;
+                expr.op = TokenKind::PercentEqual;
+                expr.right = right;
+
+                return program.add_expr(std::move(expr));
             }
 
             return left;
         }
+    
+
+
+        // ========================================================
+        // MAKE
+        //
+        // make Point{1, 2}
+        // ========================================================
+
+        NodeId make_expression() {
+            Type type =
+                parse_type();
+
+
+            expect(
+                TokenKind::LBrace,
+                "expected `{` after make type"
+            );
+
+
+            std::vector<NodeId> args;
+
+
+            if (!check(TokenKind::RBrace)) {
+                while (true) {
+
+                    args.push_back(
+                        expression_parse()
+                    );
+
+
+                    if (!match(TokenKind::Comma))
+                        break;
+                }
+            }
+
+
+            expect(
+                TokenKind::RBrace,
+                "expected `}` after make expression"
+            );
+
+
+            return program.add_expr(
+                MakeExpr{
+                    std::move(type),
+                    std::move(args)
+                }
+            );
+        }
+
+        NodeId array_literal_expression() {
+            tc::String name = qualified_name();
+            if (name.empty())
+                return program.add_expr(ArrayLiteralExpr{});
+
+            Type element_type = Type::named(std::move(name));
+            while (true) {
+                if (match(TokenKind::Star)) {
+                    element_type = Type::pointer(std::move(element_type));
+                } else if (match(TokenKind::LogicalNot)) {
+                    element_type = Type::constant(std::move(element_type));
+                } else if (match(TokenKind::At)) {
+                    element_type = Type::atomic(std::move(element_type));
+                } else if (
+                    check(TokenKind::LBracket) &&
+                    check_next(TokenKind::RBracket)
+                ) {
+                    advance();
+                    advance();
+                    element_type = Type::slice(std::move(element_type));
+                } else {
+                    break;
+                }
+            }
+
+            if (!expect(
+                TokenKind::LBracket,
+                "expected `[` after array element type"
+            )) {
+                return program.add_expr(ArrayLiteralExpr{});
+            }
+
+            std::vector<NodeId> elements;
+            if (check(TokenKind::RBracket))
+                error("array literal must contain at least one element");
+            else {
+                while (true) {
+                    elements.push_back(expression_parse());
+                    if (!match(TokenKind::Comma))
+                        break;
+                    if (check(TokenKind::RBracket))
+                        break;
+                }
+            }
+
+            expect(
+                TokenKind::RBracket,
+                "expected `]` after array literal elements"
+            );
+
+            return program.add_expr(
+                ArrayLiteralExpr{
+                    std::move(element_type),
+                    std::move(elements)
+                }
+            );
+        }
     };
+
 }
 
 #endif

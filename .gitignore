@@ -2,6 +2,9 @@
 !.gitignore
 !src
 !src/*
+!tests
+!tests/*.hc
+!tests/*.data
 !readme.md
 !std.tmp.?pp
 !libs

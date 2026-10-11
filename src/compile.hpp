@@ -1,14 +1,20 @@
 #ifndef COMPILE_HPP
 #define COMPILE_HPP
+
 #include "../libs/transcode/transcode.hpp"
 #include "types.hpp"
-#include "transpile.hpp"
-#include <memory>
+#include "lex.hpp"
+#include "parse.hpp"
+#include "codegen.hpp"
+#include "semantic.hpp"
 #include "config.h"
+
 #if DEBUG == 1
 #include <iostream>
 #endif
-namespace c{
+
+namespace hc {
+
     // ============================================================
     // COMPILER
     // ============================================================
@@ -17,33 +23,43 @@ namespace c{
         const tc::Source& source,
         std::unordered_set<tc::String>& types
     ) {
-        Lexer lexer(source);
+        Diagnostics diagnostics(source);
+        Lexer lexer(source, diagnostics);
+        if constexpr (DEBUG)
+            std::cout << "Lexing " << source.name << "...\n";
+        tc::Opt<std::vector<Token>> tokens = lexer.lex();
 
-        tc::Opt<std::vector<Token>> tokens =
-            lexer.lex();
-
-        if (!tokens) {
-            if constexpr (DEBUG)
-                std::cerr << "lex error\n";
+        if (!tokens || diagnostics.has_errors()) {
+            diagnostics.print();
             return tc::NullOpt;
         }
 
-        Parser parser(*tokens, types);
+        Parser parser(*tokens, types, diagnostics);
 
-        tc::Opt<
-            std::vector<std::unique_ptr<Decl>>
-        > ast = parser.parse();
+        if constexpr (DEBUG)
+            std::cout << "Parsing " << source.name << "...\n";
 
-        if (!ast) {
-            if constexpr (DEBUG)
-                std::cerr << "parse error\n";
+        tc::Opt<ParsedProgram> program = parser.parse();
+
+        if (!program || diagnostics.has_errors()) {
+            diagnostics.print();
+            return tc::NullOpt;
+        }
+
+        SemanticAnalyzer semantic(*program, types, diagnostics);
+        if (!semantic.analyze()) {
+            diagnostics.print();
             return tc::NullOpt;
         }
 
         Codegen codegen;
 
-        return codegen.generate(*ast);
+        if constexpr (DEBUG)
+            std::cout << "Generating code for " << program->declarations.size() << " declarations...\n";
+
+        return codegen.generate(*program);
     }
+
 }
 
 #endif

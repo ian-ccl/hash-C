@@ -585,8 +585,8 @@ bool match_tokens(
 tc::Opt<tc::Pattern> tc::Pattern::parse(const tc::StrView& pattern) noexcept {
     Pattern result;
 
-    std::vector<std::vector<Token>*> stack;
-    stack.push_back(&result.tokens);
+    std::vector<std::vector<Token>> stack;
+    stack.push_back(result.tokens);
 
     for (size_t i = 0; i < pattern.size();) {
 
@@ -595,7 +595,7 @@ tc::Opt<tc::Pattern> tc::Pattern::parse(const tc::StrView& pattern) noexcept {
             i + 1 < pattern.size() &&
             pattern[i + 1] == '%') {
 
-            stack.back()->push_back({
+            stack.back().push_back({
                 Kind::Literal,
                 "%",
                 {}
@@ -610,7 +610,7 @@ tc::Opt<tc::Pattern> tc::Pattern::parse(const tc::StrView& pattern) noexcept {
             i + 1 < pattern.size() &&
             pattern[i + 1] == '(') {
 
-            stack.push_back(new std::vector<Token>());
+            stack.emplace_back();
             i += 2;
             continue;
         }
@@ -623,16 +623,15 @@ tc::Opt<tc::Pattern> tc::Pattern::parse(const tc::StrView& pattern) noexcept {
             if (stack.size() == 1)
                 return tc::NullOpt;
 
-            std::vector<Token>* group = stack.back();
+            std::vector<Token>& group = stack.back();
             stack.pop_back();
 
-            stack.back()->push_back({
+            stack.back().push_back({
                 Kind::Group,
                 {},
-                std::move(*group)
+                std::move(group)
             });
 
-            delete group;
             i += 2;
             continue;
         }
@@ -642,16 +641,16 @@ tc::Opt<tc::Pattern> tc::Pattern::parse(const tc::StrView& pattern) noexcept {
             i + 3 <= pattern.size() &&
             pattern.substr(i, 4) == "%...") {
 
-            if (stack.back()->empty())
+            if (stack.back().empty())
                 return tc::NullOpt;
 
-            Token& last = stack.back()->back();
+            Token& last = stack.back().back();
 
             if (last.kind != Kind::Group)
                 return tc::NullOpt;
 
             Token repeated = last;
-            stack.back()->push_back(std::move(repeated));
+            stack.back().push_back(std::move(repeated));
 
             i += 4;
             continue;
@@ -681,7 +680,7 @@ tc::Opt<tc::Pattern> tc::Pattern::parse(const tc::StrView& pattern) noexcept {
             if (kind == Kind::Literal)
                 return tc::NullOpt;
 
-            stack.back()->push_back({
+            stack.back().push_back({
                 kind,
                 {},
                 {}
@@ -697,7 +696,7 @@ tc::Opt<tc::Pattern> tc::Pattern::parse(const tc::StrView& pattern) noexcept {
         while (i < pattern.size() && pattern[i] != '%')
             ++i;
 
-        stack.back()->push_back({
+        stack.back().push_back({
             Kind::Literal,
             tc::String(pattern.substr(begin, i - begin)),
             {}
@@ -822,4 +821,91 @@ bool tc::MatchOptions::operator&(
 std::ostream& operator<<(std::ostream& os, tc::Position p) {
     os << p.line << ':' << p.column;
     return os;
+}
+
+bool tc::is_commented(tc::StrView s, size_t pos) noexcept {
+    if (pos >= s.size())
+        return false;
+
+    bool in_string = false;
+    bool in_char = false;
+    bool in_line_comment = false;
+    bool in_block_comment = false;
+    bool escaped = false;
+
+    for (size_t i = 0; i < pos; ++i) {
+        char c = s[i];
+        char next = (i + 1 < s.size()) ? s[i + 1] : '\0';
+
+        if (in_line_comment) {
+            if (c == '\n')
+                in_line_comment = false;
+
+            continue;
+        }
+
+        if (in_block_comment) {
+            if (c == '*' && next == '/') {
+                in_block_comment = false;
+                ++i;
+            }
+
+            continue;
+        }
+
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+
+            continue;
+        }
+
+        if (in_char) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '\'') {
+                in_char = false;
+            }
+
+            continue;
+        }
+
+        // No estamos dentro de literal ni comentario.
+        if (c == '/' && next == '/') {
+            in_line_comment = true;
+            ++i;
+            continue;
+        }
+
+        if (c == '/' && next == '*') {
+            in_block_comment = true;
+            ++i;
+            continue;
+        }
+
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
+    }
+
+    return in_line_comment || in_block_comment;
+}
+
+bool tc::is_commented(tc::StrView s, tc::Position pos) noexcept {
+    auto idx = pos.to_idx({"none", tc::String{s}});
+    if (!idx) return false;
+    return tc::is_commented(s, *idx);
 }

@@ -3,7 +3,7 @@
 #include "../libs/transcode/transcode.hpp"
 #include <vector>
 #include <algorithm>
-namespace c {
+namespace hc {
     class Mangler {
         public:
             tc::Opt<tc::String> mangle(tc::String name) const {

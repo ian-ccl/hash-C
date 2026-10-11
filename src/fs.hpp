@@ -5,7 +5,7 @@
 #include <sstream>
 #include <filesystem>
 
-namespace c {
+namespace hc {
 
     static std::string read_file(
         const std::string& filename

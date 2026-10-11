@@ -1,11 +1,11 @@
 #include "std.tmp.hpp"
-
+#include <cstdio>0
 static void print_i(ptrdiff_t x) {
     printf("%td", x);
 }
 
 static void print_p(hc::ptr<void> p) {
-    printf("%p", p._p);
+    printf("%p", p.cptr);
 }
 
 static void print_u(size_t x) {
@@ -16,20 +16,8 @@ static void print_f(double x) {
     printf("%f", x);
 }
 
-static void print_mi(intmax_t x) {
-    printf("%jd", x);
-}
-
-static void print_mu(uintmax_t x) {
-    printf("%ju", x);
-}
-
-static void print_mf(long double x) {
-    printf("%Lf", x);
-}
-
 static void print_s(hc::slice<char> s) {
-    printf("%.*s", (int)s.size, s.ptr);
+    printf("%.*s", (int)s.size, s.ptr.cptr);
 }
 
 static void print_c(char c) {
@@ -70,26 +58,6 @@ void printdef(const char* fmt, va_list ap) {
                 print_f(va_arg(ap, double));
                 break;
 
-            case 'm':
-                switch (fmt[++i]) {
-                    case 'i':
-                        print_mi(va_arg(ap, intmax_t));
-                        break;
-
-                    case 'u':
-                        print_mu(va_arg(ap, uintmax_t));
-                        break;
-
-                    case 'f':
-                        print_mf(va_arg(ap, long double));
-                        break;
-
-                    default:
-                        // formato inválido
-                        break;
-                }
-                break;
-
             case 's':
                 print_s(va_arg(ap, hc::slice<char>));
                 break;
@@ -108,9 +76,11 @@ void printdef(const char* fmt, va_list ap) {
                     i++;
                     break;
                 }
-                print_b((bool)va_arg(ap, int));
+                print_b(static_cast<bool>(va_arg(ap, int)));
+                break;
             case 'p':
                 print_p(va_arg(ap, hc::ptr<void>));
+                break;
             case '%':
             default:
                 putchar('%');
@@ -142,9 +112,8 @@ extern "C" void _I3std6readln(hc::slice<char> buf, hc::ptr<hc::ptrdiff_t> errcod
     size_t length = 0;
 
     buf.ptr = (char*)malloc(capacity);
-    if (!buf.ptr) {
+    if (! buf.ptr) {
         *errcode = 1;
-        buf.ptr = nullptr;
         return;
     }
     
@@ -183,9 +152,25 @@ extern "C" hc::slice<void> _I3std5alloc4list(size_t elemsize, size_t elems) {
 }
 
 extern "C" void _I3std4free(hc::ptr<void> p) {
-    free(p._p);
+    free(p.cptr);
 }
 
 extern "C" void _I3std4free4list(hc::slice<void> p) {
     free(p.ptr);
+}
+extern "C" void _I3std4exit(hc::ptrdiff_t x) {
+    throw (int)x;
+}
+
+extern "C" void _I3std4exit5total(hc::ptrdiff_t x) {
+    exit((int)x);
+}
+
+hc::atomic<int> error;
+
+extern "C" int _I3std5error() {
+    return error.b931e96c9f3b0209ddb0ab178a28aea7bba0c39966d5a3c2d1e3be7abf667c26.exchange(0);
+}
+extern "C" void _I3std5error3set(int x) {
+    error = x;
 }

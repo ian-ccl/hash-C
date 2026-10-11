@@ -2,7 +2,7 @@
 #define HCTYPES_HPP
 
 #include "../libs/transcode/transcode.hpp"
-namespace c {
+namespace hc {
     inline void get_types(
         const tc::Source& source,
         tc::Set<tc::String>& types
@@ -46,7 +46,8 @@ namespace c {
             );
 
             // typedef Nuevo Viejo;
-            if (word == "typedef") {
+            // extern_type Nuevo [CPPtype];
+            if (word == "typedef" || word == "extern_type") {
                 // Nuevo
                 while (idx < source.source.size() &&
                     std::isspace(

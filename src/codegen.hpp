@@ -1,38 +1,60 @@
 #ifndef CODEGEN_HPP
 #define CODEGEN_HPP
-#include <sstream>
-#include "../libs/transcode/transcode.hpp"
-#include "types.hpp"
-#include <vector>
-#include <memory>
-#include "mangle.hpp"
-namespace c
-{
 
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "../libs/transcode/transcode.hpp"
+
+#include "types.hpp"
+#include "mangle.hpp"
+
+namespace hc
+{
     // ============================================================
     // CODE GENERATOR
     // ============================================================
+
     static inline bool first_file = true;
+    static inline size_t iter_count = 0;
 
     class Codegen
     {
         std::ostringstream out;
+        const ParsedProgram* program = nullptr;
+        std::unordered_map<tc::String, tc::String> external_types;
 
     public:
-        std::string generate(
-            const std::vector<std::unique_ptr<Decl>> &declarations)
+        std::string generate(const ParsedProgram& parsed)
         {
-            for (const auto &decl : declarations)
-                declaration(*decl);
+            program = &parsed;
+            external_types.clear();
+
+            for (const Decl& decl : parsed.declarations) {
+                if (const auto* external = std::get_if<ExternTypeDecl>(&decl))
+                    external_types.emplace(external->name, external->cpp_type);
+            }
+
+            if constexpr (DEBUG)
+                std::cout << "Generating code for " << parsed.declarations.size() << " declarations...\n";
+
+            for (const Decl& decl : parsed.declarations)
+                declaration(decl);
 
             tc::String code = out.str();
+
             code = "#include \"std.tmp.hpp\"\n" + code;
-            if (first_file) {
+
+            if (first_file)
+            {
                 code += R"(
 int main(int argc, char** argv) {
-    hc::slice<char>* args = nullptr;
+    hc::slice<char> args[argc];
     try {
-        args = new hc::slice<char>[argc];
         for (int i = 0; i < argc; ++i) {
             std::size_t len = 0;
 
@@ -51,132 +73,196 @@ int main(int argc, char** argv) {
                 static_cast<std::size_t>(argc)
             }
         );
-    } catch(int x) {return x;}
-    delete[] args;
+    } catch(int x) {
+        return x;
+    }
     return 0;
 }
 )";
+
                 first_file = false;
             }
+
             return code;
         }
 
     private:
-        void line(const std::string &text = "")
+
+        // ========================================================
+        // HELPERS
+        // ========================================================
+
+        void line(const std::string& text = "")
         {
-            out << text;
+            out << text << ' ';
         }
 
-        std::string type(const Type &_type)
+        const ExprNode& expr_node(NodeId id) const
         {
-            switch (_type.kind)
+            return program->expr(id);
+        }
+
+        const StmtNode& stmt_node(NodeId id) const
+        {
+            return program->stmt(id);
+        }
+
+        // ========================================================
+        // TYPE
+        // ========================================================
+
+        std::string type(const Type& value)
+        {
+            switch (value.kind)
             {
-            case TypeKind::Int:
-                return "std::ptrdiff_t";
+                case Type::Kind::Named:
+                    return named_type(value.name);
 
-            case TypeKind::UInt:
-                return "std::size_t";
+                case Type::Kind::Pointer:
+                    return "hc::ptr<" +
+                        (value.subtype.get() ? type(*value.subtype) : named_type(value.name)) +
+                        ">";
 
-            case TypeKind::Float:
-                return "double";
+                case Type::Kind::Slice:
+                    return "hc::slice<" +
+                            (value.subtype.get() ? type(*value.subtype) : named_type(value.name)) +
+                            ">";
 
-            case TypeKind::Bool:
-                return "bool";
+                case Type::Kind::Array:
+                    return "hc::array<" +
+                            (value.subtype.get() ? type(*value.subtype) : named_type(value.name)) +
+                            ", " +
+                            std::to_string(value.size) +
+                            ">";
 
-            case TypeKind::Char:
-                return "char";
+                case Type::Kind::Constant:
+                    return "hc::constant<" +
+                            (value.subtype.get() ? type(*value.subtype) : named_type(value.name)) +
+                            ">";
+                case Type::Kind::Cursor:
+                    return "hc::cursor<" +
+                            (value.subtype.get() ? type(*value.subtype) : named_type(value.name)) +
+                            ">";
+                case Type::Kind::Atomic:
+                    return "hc::atomic<" +
+                            (value.subtype.get() ? type(*value.subtype) : named_type(value.name)) +
+                            ">";
 
-            case TypeKind::Void:
-                return "void";
+                case Type::Kind::Typeof:
+                    return "decltype(" +
+                        expression(expr_node(value.expression)) +
+                        ")";
 
-            case TypeKind::Named:
-                if (_type.name == "int")
-                    return "hc::ptrdiff_t";
-
-                if (_type.name == "uint")
-                    return "hc::size_t";
-
-                if (_type.name == "float")
-                    return "double";
-
-                if (_type.name == "bool")
-                    return "bool";
-
-                if (_type.name == "char")
-                    return "char";
-
-                if (_type.name == "void")
-                    return "void";
-
-                if (_type.name == "ubyte")
-                    return "hc::ubyte";
-                if (_type.name == "ibyte")
-                    return "hc::ibyte";
-                if (auto name = Mangler{}.mangle(_type.name))
-                {
-                    return *name;
+                case Type::Kind::Function: {
+                    std::string result =
+                        "hc::function<" +
+                        (value.subtype ? type(*value.subtype) : "void") +
+                        "(";
+                    for (size_t i = 0; i < value.parameters.size(); ++i) {
+                        if (i != 0)
+                            result += ", ";
+                        result += type(value.parameters[i]);
+                    }
+                    return result + ")>";
                 }
-                return "";
-
-            case TypeKind::Pointer:
-                return "hc::ptr<" + (type(_type.base ? *(_type.base) : Type{})) + ">";
-
-            case TypeKind::Slice:
-                return "hc::slice<" +
-                       type(*(_type.base)) +
-                       ">";
-
-            case TypeKind::Array:
-                return "hc::array<" +
-                       type(*(_type.base)) +
-                       ", " +
-                       std::to_string(_type.array_size) +
-                       ">";
-            case TypeKind::Const:
-                return "hc::constant<" + type(*(_type.base)) + ">";
             }
 
             return "void";
         }
 
-        void declaration(const Decl &decl)
+        std::string named_type(const tc::String& name)
         {
-            if (auto *fn =
-                    dynamic_cast<const FunctionDecl *>(&decl))
-            {
-                function(*fn);
-                return;
-            }
+            const auto external = external_types.find(name);
+            if (external != external_types.end())
+                return external->second;
 
-            if (auto *st =
-                    dynamic_cast<const StructDecl *>(&decl))
-            {
-                structure(*st);
-                return;
-            }
+            if (name == "int")
+                return "hc::ptrdiff_t";
 
-            if (auto *td =
-                    dynamic_cast<const TypedefDecl *>(&decl))
-            {
-                typedef_decl(*td);
-                return;
-            }
+            if (name == "uint")
+                return "hc::size_t";
 
-            if (auto *en =
-                    dynamic_cast<const EnumDecl *>(&decl))
-            {
-                enumeration(*en);
-                return;
-            }
+            if (name == "float")
+                return "double";
 
-            if (auto *cppdecl = dynamic_cast<const Cpp *>(&decl))
-            {
-                cpp(*cppdecl);
-                return;
-            }
+            if (name == "bool")
+                return "bool";
+
+            if (name == "char")
+                return "char";
+
+            if (name == "void")
+                return "void";
+
+            if (name == "ubyte")
+                return "hc::ubyte";
+
+            if (name == "ibyte")
+                return "hc::ibyte";
+
+            if (name == "range")
+                return "hc::range";
+
+            Mangler mangler;
+
+            tc::Opt<tc::String> mangled =
+                mangler.mangle(name);
+
+            if (mangled)
+                return *mangled;
+
+            return name;
         }
 
-        void function(const FunctionDecl &fn)
+        // ========================================================
+        // DECLARATIONS
+        // ========================================================
+
+        void declaration(const Decl& decl)
+        {
+            std::visit(
+                [this](const auto& value)
+                {
+                    declaration_node(value);
+                },
+                decl
+            );
+        }
+
+        void declaration_node(const FunctionDecl& fn)
+        {
+            function(fn);
+        }
+
+        void declaration_node(const StructDecl& st)
+        {
+            structure(st);
+        }
+
+        void declaration_node(const TypedefDecl& td)
+        {
+            typedef_decl(td);
+        }
+
+        void declaration_node(const ExternTypeDecl&)
+        {
+        }
+
+        void declaration_node(const EnumDecl& en)
+        {
+            enumeration(en);
+        }
+
+        void declaration_node(const Cpp& cpp_block)
+        {
+            cpp(cpp_block);
+        }
+
+        // ========================================================
+        // FUNCTION
+        // ========================================================
+
+        void function(const FunctionDecl& fn)
         {
             Mangler mangler;
 
@@ -186,442 +272,849 @@ int main(int argc, char** argv) {
             if (!name)
                 return;
 
-            out << "extern \"C\" auto "
-                << (*name == "main" ? "_I4main" : *name)
-                << "(";
+            out << "extern \"C\" auto ";
 
-            for (size_t i = 0; i < fn.parameters.size(); ++i)
+            if (*name == "main")
+                out << "_I4main";
+            else
+                out << *name;
+
+            out << "(";
+
+            for (size_t i = 0;
+                 i < fn.parameters.size();
+                 ++i)
             {
-                if (i)
+                if (i != 0)
                     out << ", ";
 
-                Mangler mangler;
-                tc::Opt<tc::String> name = mangler.mangle(fn.parameters[i].name);
+                const Variable& parameter =
+                    fn.parameters[i];
 
-                if (!name)
-                {
-                    name = "";
-                }
+                tc::Opt<tc::String> parameter_name =
+                    mangler.mangle(parameter.name);
 
-                out << type(fn.parameters[i].type)
+                if (!parameter_name)
+                    continue;
+
+                out << type(parameter.type)
                     << " "
-                    << *name;
+                    << *parameter_name;
+            }
+
+            if (fn.variadic)
+            {
+                if (!fn.parameters.empty())
+                    out << ", ";
+
+                out << "...";
             }
 
             out << ") -> "
                 << type(fn.return_type);
 
-            if (fn.body == nullptr)
+            if (!fn.has_body)
             {
                 line(";");
                 return;
             }
 
-            out << " {\n";
+            line(" {");
 
-            for (const auto &statement :
-                 fn.body->statements)
-            {
-                statement_node(*statement);
-            }
+            const StmtNode& body =
+                stmt_node(fn.body);
+
+            std::visit(
+                [this](const auto& body_node)
+                {
+                    function_body(body_node);
+                },
+                body
+            );
 
             line("}");
         }
 
-        void structure(const StructDecl &st)
+        void function_body(const BlockStmt& block)
+        {
+            for (NodeId id : block.statements)
+                statement_node(stmt_node(id));
+        }
+
+        template <typename T>
+        void function_body(const T&)
+        {
+            /*
+             * Una FunctionDecl debería tener un BlockStmt como body.
+             * Este overload evita errores de compilación si el árbol
+             * está corrupto.
+             */
+        }
+
+        // ========================================================
+        // STRUCT
+        // ========================================================
+
+        void  structure(const StructDecl& st)
         {
             Mangler mangler;
-            tc::String stname;
-            
-            if (auto name = mangler.mangle(st.name))
-                line(
-                    "struct " +
-                    (stname = *name)+
-                    (st.copyable ? " {" : " : hc::NonCopyable {"));
-            else
-                line(
-                    "struct {");
 
-            for (const Variable &field : st.fields)
+            tc::String stname;
+
+            tc::Opt<tc::String> mangled =
+                mangler.mangle(st.name);
+
+            if (mangled)
             {
-                line(
-                    type(field.type) +
-                    " " +
-                    field.name +
-                    ";");
+                stname = *mangled;
+
+                out << "struct "
+                    << stname;
+
+                if (!st.copyable)
+                    out << " : hc::NonCopyable";
+
+                out << " {";
             }
-            out << stname << '(';
-            const c::Variable* back = &st.fields.back();
-            for (const Variable &field : st.fields)
+            else
             {
-                out << type(field.type) << " " << field.name;
-                if (&field != back) out << ',';
+                line("struct {");
             }
-            out << ") : ";
-            for (const Variable &field : st.fields)
+
+            for (const Variable& field : st.fields)
             {
-                out << field.name << '(' << field.name << ')';
-                if (&field != back) out << ',';
+                out
+                    << "    "
+                    << type(field.type)
+                    << " "
+                    << field.name
+                    << ";";
             }
-            out << "{}";
-            out << stname << "() = default;";
+
+            /*
+             * Constructor solamente si tiene nombre.
+             *
+             * También evitamos fields.back() si no hay campos.
+             */
+
+            if (mangled && !st.fields.empty())
+            {
+                out << "    "
+                    << stname
+                    << "(";
+
+                for (size_t i = 0;
+                     i < st.fields.size();
+                     ++i)
+                {
+                    if (i != 0)
+                        out << ", ";
+
+                    const Variable& field =
+                        st.fields[i];
+
+                    out
+                        << type(field.type)
+                        << " "
+                        << field.name;
+                }
+
+                out << ") : ";
+
+                for (size_t i = 0;
+                     i < st.fields.size();
+                     ++i)
+                {
+                    if (i != 0)
+                        out << ", ";
+
+                    const Variable& field =
+                        st.fields[i];
+
+                    out
+                        << field.name
+                        << "("
+                        << field.name
+                        << ")";
+                }
+
+                out << " {}";
+            }
+
+            if (mangled)
+            {
+                out << "    "
+                    << stname
+                    << "() = default;";
+            }
+
             line("};");
         }
 
-        void typedef_decl(const TypedefDecl &decl)
+        // ========================================================
+        // TYPEDEF
+        // ========================================================
+
+        void typedef_decl(const TypedefDecl& decl)
         {
             Mangler mangler;
-            if (auto name = mangler.mangle(decl.name))
 
-                line(
-                    "using " +
-                    *name +
-                    " = " +
-                    type(decl.type) +
-                    ";");
-            else
-                line(
-                    "using = " + type(decl.type) + ";");
+            tc::Opt<tc::String> name =
+                mangler.mangle(decl.name);
+
+            if (!name)
+                return;
+
+            line(
+                "using " +
+                *name +
+                " = " +
+                type(decl.type) +
+                ";"
+            );
         }
 
-        void enumeration(const EnumDecl &decl)
+        // ========================================================
+        // ENUM
+        // ========================================================
+
+        void enumeration(const EnumDecl& decl)
         {
             Mangler mangler;
-            if (auto name = mangler.mangle(decl.name))
 
-                line(
-                    "enum " +
-                    *name +
-                    " {");
-            else
-                line(
-                    "enum {");
+            tc::Opt<tc::String> name =
+                mangler.mangle(decl.name);
 
-            for (size_t i = 0; i < decl.values.size(); ++i)
+            if (!name)
+                return;
+
+            out << "typedef enum "
+                << *name
+                << " {";
+
+            for (size_t i = 0;
+                 i < decl.values.size();
+                 ++i)
             {
-                tc::String text =
-                    decl.values[i];
+                tc::Opt<tc::String> value =
+                    mangler.mangle(decl.values[i]);
+
+                if (!value)
+                    continue;
+
+                out
+                    << "    "
+                    << *value;
 
                 if (i + 1 < decl.values.size())
-                    text += ",";
+                    out << ",";
 
-                line(text);
+                out << ' ';
             }
 
-            line("};");
+            out << "} "
+                << *name
+                << ";";
         }
 
-        void defer(const DeferStmt &decl)
+        // ========================================================
+        // C++
+        // ========================================================
+
+        void cpp(const Cpp& cpp_block)
+        {
+            out << cpp_block.code;
+        }
+
+        // ========================================================
+        // STATEMENTS
+        // ========================================================
+
+        void statement_node(const StmtNode& stmt)
+        {
+            std::visit(
+                [this](const auto& value)
+                {
+                    statement(value);
+                },
+                stmt
+            );
+        }
+
+        // --------------------------------------------------------
+        // Block
+        // --------------------------------------------------------
+
+        void statement(const BlockStmt& block)
+        {
+            line("{");
+
+            for (NodeId id : block.statements)
+                statement_node(stmt_node(id));
+
+            line("}");
+        }
+
+        // --------------------------------------------------------
+        // Expression statement
+        // --------------------------------------------------------
+
+        void statement(const ExprStmt& stmt)
+        {
+            line(
+                expression(expr_node(stmt.expression)) +
+                ";"
+            );
+        }
+
+        // --------------------------------------------------------
+        // Return
+        // --------------------------------------------------------
+
+        void statement(const ReturnStmt& stmt)
+        {
+            if (stmt.has_value)
+            {
+                line(
+                    "return " +
+                    expression(expr_node(stmt.value)) +
+                    ";"
+                );
+            }
+            else
+            {
+                line("return;");
+            }
+        }
+
+        // --------------------------------------------------------
+        // Defer
+        // --------------------------------------------------------
+
+        void statement(const DeferStmt& stmt)
+        {
+            defer(stmt);
+        }
+
+        // --------------------------------------------------------
+        // Break
+        // --------------------------------------------------------
+
+        void statement(const BreakStmt&)
+        {
+            line("break;");
+        }
+
+        // --------------------------------------------------------
+        // Continue
+        // --------------------------------------------------------
+
+        void statement(const ContinueStmt&)
+        {
+            line("continue;");
+        }
+
+        // --------------------------------------------------------
+        // Variable declaration
+        // --------------------------------------------------------
+
+        void statement(const VariableDeclStmt& stmt)
+        {
+            std::string result =
+                type(stmt.type) +
+                " " +
+                stmt.name;
+
+            if (stmt.has_initializer)
+            {
+                result +=
+                    " = " +
+                    expression(
+                        expr_node(stmt.initializer)
+                    );
+            }
+
+            result += ";";
+
+            line(result);
+        }
+
+        // --------------------------------------------------------
+        // If
+        // --------------------------------------------------------
+
+        void statement(const IfStmt& stmt)
+        {
+            line(
+                "if (" +
+                expression(expr_node(stmt.condition)) +
+                ")"
+            );
+
+            statement_node(
+                stmt_node(stmt.then_branch)
+            );
+
+            if (stmt.has_else)
+            {
+                line("else");
+
+                statement_node(
+                    stmt_node(stmt.else_branch)
+                );
+            }
+        }
+
+        // --------------------------------------------------------
+        // While
+        // --------------------------------------------------------
+
+        void statement(const WhileStmt& stmt)
+        {
+            line(
+                "while (" +
+                expression(expr_node(stmt.condition)) +
+                ")"
+            );
+
+            statement_node(
+                stmt_node(stmt.body)
+            );
+        }
+
+        // --------------------------------------------------------
+        // Do
+        // --------------------------------------------------------
+
+        void statement(const DoStmt& stmt)
+        {
+            line("do");
+
+            statement_node(
+                stmt_node(stmt.body)
+            );
+
+            line(
+                "while (" +
+                expression(expr_node(stmt.condition)) +
+                ");"
+            );
+        }
+
+        // --------------------------------------------------------
+        // Iter
+        // --------------------------------------------------------
+        void statement(const IterStmt& stmt)
+        {
+            auto& cursor_variable = std::get<VariableDeclStmt>(stmt_node(stmt.cursor_variable));
+            const size_t iter_number = iter_count++;
+            const auto* iterable_name =
+                std::get_if<NameExpr>(&expr_node(stmt.iterable));
+            std::string iterable;
+            if (iterable_name == nullptr) {
+                iterable = "_4temp4iter_" + std::to_string(iter_number);
+                out << "{ auto " << iterable << " = "
+                    << expression(expr_node(stmt.iterable)) << "; ";
+            } else {
+                iterable = expression(expr_node(stmt.iterable));
+            }
+            out << "for (size_t _I4idx = 0; _I4idx < " << iterable << ".size; ++_I4idx) {"
+                << type(cursor_variable.type) << " " << cursor_variable.name << " (&(" << iterable << ".ptr[_I4idx]), _I4idx);";
+
+            statement_node(stmt_node(stmt.body));
+            
+            out << "}";
+            if (iterable_name == nullptr)
+                out << "}";
+        }
+
+        // --------------------------------------------------------
+        // For
+        // --------------------------------------------------------
+
+        void statement(const ForStmt& stmt)
+        {
+            out << "for (";
+
+            if (stmt.has_initialization)
+            {
+                out << for_initialization(
+                    stmt.initialization
+                );
+            }
+
+            out << "; ";
+
+            if (stmt.has_condition)
+            {
+                out << expression(
+                    expr_node(stmt.condition)
+                );
+            }
+
+            out << "; ";
+
+            if (stmt.has_increment)
+            {
+                out << expression(
+                    expr_node(stmt.increment)
+                );
+            }
+
+            out << ")";
+
+            statement_node(
+                stmt_node(stmt.body)
+            );
+        }
+
+        void statement(const SendStmt& stmt)
+        {
+            Mangler mangler;
+            if (stmt.result)
+            {
+                out << "auto " << stmt.result->name << " = ";
+            }
+            tc::Opt<tc::String> mangled = mangler.mangle(stmt.message_function.name);
+            if (mangled)
+                out << *mangled;
+            else
+                out << stmt.message_function.name;
+            out << "(";
+            for (size_t i = 0; i < stmt.args.size(); ++i) {
+                if (i != 0)
+                    out << ", ";
+                out << expression(expr_node(stmt.args[i]));
+            }
+            out << ");";
+        }
+
+        // ========================================================
+        // FOR INITIALIZATION
+        // ========================================================
+
+        std::string for_initialization(NodeId id)
+        {
+            const StmtNode& stmt =
+                stmt_node(id);
+
+            return std::visit(
+                [this](const auto& value) -> std::string
+                {
+                    return for_initialization_node(value);
+                },
+                stmt
+            );
+        }
+
+        std::string for_initialization_node(
+            const ExprStmt& stmt)
+        {
+            return expression(
+                expr_node(stmt.expression)
+            );
+        }
+
+        std::string for_initialization_node(
+            const VariableDeclStmt& stmt)
+        {
+            std::string result =
+                type(stmt.type) +
+                " " +
+                stmt.name;
+
+            if (stmt.has_initializer)
+            {
+                result +=
+                    " = " +
+                    expression(
+                        expr_node(stmt.initializer)
+                    );
+            }
+
+            return result;
+        }
+
+        template <typename T>
+        std::string for_initialization_node(const T&)
+        {
+            return "";
+        }
+
+        // ========================================================
+        // DEFER
+        // ========================================================
+
+        void defer(const DeferStmt& stmt)
         {
             static size_t defer_no = 0;
-            tc::String no = std::to_string(defer_no);
-            line(
-                "hc::Defer _I5defer" + std::to_string(no.size()) + no + "4impl6detail2hc = [&](){");
 
-            for (const auto &statement :
-                 decl.body->statements)
-            {
-                statement_node(*statement);
-            }
+            tc::String no =
+                std::to_string(defer_no);
+
+            out
+                << "hc::Defer _I5defer"
+                << std::to_string(no.size())
+                << no
+                << "4impl6detail2hc = [&](){\n";
+
+            const StmtNode& body =
+                stmt_node(stmt.body);
+
+            std::visit(
+                [this](const auto& value)
+                {
+                    defer_body(value);
+                },
+                body
+            );
 
             line("};");
 
-            defer_no++;
+            ++defer_no;
         }
 
-        void cpp(const Cpp &cpp)
+        void defer_body(const BlockStmt& block)
         {
-            out
-                << cpp.code;
+            for (NodeId id : block.statements)
+                statement_node(stmt_node(id));
         }
 
-        void statement_node(const Stmt &stmt)
+        template <typename T>
+        void defer_body(const T&)
         {
-            if (auto *block =
-                    dynamic_cast<const BlockStmt *>(&stmt))
-            {
-                line("{");
-
-                for (const auto &child :
-                     block->statements)
-                {
-                    statement_node(*child);
-                }
-
-                line("}");
-                return;
-            }
-
-            if (auto *expr =
-                    dynamic_cast<const ExprStmt *>(&stmt))
-            {
-                line(
-                    expression(*expr->expression) +
-                    ";");
-                return;
-            }
-
-            if (auto *ret =
-                    dynamic_cast<const ReturnStmt *>(&stmt))
-            {
-                if (ret->value)
-                {
-                    line(
-                        "return " +
-                        expression(*ret->value) +
-                        ";");
-                }
-                else
-                {
-                    line("return;");
-                }
-
-                return;
-            }
-
-            if (auto *def = dynamic_cast<const DeferStmt *>(&stmt))
-            {
-                defer(*def);
-                return;
-            }
-
-            if (dynamic_cast<const BreakStmt *>(&stmt))
-            {
-                line("break;");
-                return;
-            }
-
-            if (dynamic_cast<const ContinueStmt *>(&stmt))
-            {
-                line("continue;");
-                return;
-            }
-
-            if (auto *var =
-                    dynamic_cast<const VariableDeclStmt *>(&stmt))
-            {
-                std::string result =
-                    type(var->type) +
-                    " " +
-                    var->name;
-
-                if (var->initializer)
-                {
-                    result +=
-                        " = " +
-                        expression(*var->initializer);
-                }
-
-                result += ";";
-
-                line(result);
-                return;
-            }
-
-            if (auto *ifs =
-                    dynamic_cast<const IfStmt *>(&stmt))
-            {
-                line(
-                    "if (" +
-                    expression(*ifs->condition) +
-                    ")");
-
-                statement_node(*ifs->then_branch);
-
-                if (ifs->else_branch)
-                {
-                    line("else");
-                    statement_node(*ifs->else_branch);
-                }
-
-                return;
-            }
-
-            if (auto *wh =
-                    dynamic_cast<const WhileStmt *>(&stmt))
-            {
-                line(
-                    "while (" +
-                    expression(*wh->condition) +
-                    ")");
-
-                statement_node(*wh->body);
-                return;
-            }
-
-            if (auto *ds =
-                    dynamic_cast<const DoStmt *>(&stmt))
-            {
-                line("do");
-                statement_node(*ds->body);
-
-                line(
-                    "while (" +
-                    expression(*ds->condition) +
-                    ");");
-
-                return;
-            }
-
-            if (auto *fs =
-                    dynamic_cast<const ForStmt *>(&stmt))
-            {
-                line(
-                    "for (" +
-                    for_initialization(fs->initialization) +
-                    "; " +
-                    (fs->condition
-                         ? expression(*fs->condition)
-                         : "") +
-                    "; " +
-                    (fs->increment
-                         ? expression(*fs->increment)
-                         : "") +
-                    ")");
-
-                statement_node(*fs->body);
-                return;
-            }
         }
 
-        std::string for_initialization(
-            const std::unique_ptr<Stmt> &stmt)
+        // ========================================================
+        // EXPRESSIONS
+        // ========================================================
+
+        std::string expression(const ExprNode& expr)
         {
-            if (!stmt)
-                return "";
-
-            if (auto *expr =
-                    dynamic_cast<const ExprStmt *>(stmt.get()))
-            {
-                return expression(*expr->expression);
-            }
-
-            if (auto *var =
-                    dynamic_cast<const VariableDeclStmt *>(
-                        stmt.get()))
-            {
-                std::string result =
-                    type(var->type) +
-                    " " +
-                    var->name;
-
-                if (var->initializer)
+            return std::visit(
+                [this](const auto& value) -> std::string
                 {
-                    result +=
-                        " = " +
-                        expression(*var->initializer);
-                }
-
-                return result;
-            }
-
-            return "";
+                    return expression_node(value);
+                },
+                expr
+            );
         }
 
-        std::string expression(const Expr &expr)
+        std::string expression_node(const CastExpr& cast) {
+            return "(" + type(cast.type) + ")(" + expression(expr_node(cast.expression)) + ")";
+        }
+
+        std::string expression_node(const InfoExpr& info) {
+            return std::string(info.is_size ? "sizeof(" : "alignof(") +
+                type(info.type) +
+                ")";
+        }
+
+        // --------------------------------------------------------
+        // Literal
+        // --------------------------------------------------------
+
+        std::string expression_node(const LiteralExpr& literal) {
+            return literal.value;
+        }
+
+        std::string expression_node(const StringLiteralExpr& literal) {
+            tc::String value = "hc::slice<const char>{" + literal.value + ", " + std::to_string(literal.length) + "}";
+            return value;
+        }
+
+        // --------------------------------------------------------
+        // Name
+        // --------------------------------------------------------
+
+        std::string expression_node(
+            const NameExpr& name)
         {
-            if (auto *literal =
-                    dynamic_cast<const LiteralExpr *>(&expr))
-            {
-                return literal->value;
-            }
+            Mangler mangler;
 
-            if (auto *name =
-                    dynamic_cast<const NameExpr *>(&expr))
-            {
-                Mangler mangler;
-                tc::Opt<tc::String> mname = mangler.mangle(name->name);
-                return mname ? *mname : "";
-            }
+            tc::Opt<tc::String> mangled =
+                mangler.mangle(name.name);
 
-            if (auto *unary =
-                    dynamic_cast<const UnaryExpr *>(&expr))
-            {
-                return unary_operator(unary->op) +
-                       expression(*unary->operand);
-            }
+            if (mangled)
+                return *mangled;
 
-            if (auto *binary =
-                    dynamic_cast<const BinaryExpr *>(&expr))
-            {
-                return "(" +
-                       expression(*binary->left) +
-                       " " +
-                       binary_operator(binary->op) +
-                       " " +
-                       expression(*binary->right) +
-                       ")";
-            }
-
-            if (auto *call =
-                    dynamic_cast<const CallExpr *>(&expr))
-            {
-                std::string result =
-                    expression(*call->callee) +
-                    "(";
-
-                for (size_t i = 0; i < call->args.size(); ++i)
-                {
-                    if (i)
-                        result += ", ";
-
-                    result +=
-                        expression(*call->args[i]);
-                }
-
-                result += ")";
-
-                return result;
-            }
-
-            if (auto *index =
-                    dynamic_cast<const IndexExpr *>(&expr))
-            {
-                return expression(*index->object) +
-                       "[" +
-                       expression(*index->index) +
-                       "]";
-            }
-
-            if (auto *member =
-                    dynamic_cast<const MemberExpr *>(&expr))
-            {
-                return expression(*member->object) +
-                       (member->pointer
-                            ? "->"
-                            : ".") +
-                       member->member;
-            }
-
-            if (auto *conditional =
-                    dynamic_cast<const ConditionalExpr *>(&expr))
-            {
-                return "(" +
-                       expression(*conditional->condition) +
-                       " ? " +
-                       expression(*conditional->when_true) +
-                       " : " +
-                       expression(*conditional->when_false) +
-                       ")";
-            }
-            if (auto *make = dynamic_cast<const MakeExpr *>(&expr))
-            {
-                std::string res;
-                res += type(make->type);
-                res += '(';
-                for (size_t i = 0; i < make->args.size(); i++)
-                {
-                    const Expr &expr = *(make->args[i]);
-                    res += expression(expr);
-                    if (i + 1 != make->args.size())
-                        res += ", ";
-                }
-                res += ")";
-                return res;
-            }
-
-            return "";
+            return name.name;
         }
+
+        // --------------------------------------------------------
+        // Unary
+        // --------------------------------------------------------
+
+        std::string expression_node(
+            const UnaryExpr& unary)
+        {
+            return unary_operator(unary.op) +
+                   expression(
+                       expr_node(unary.operand)
+                   );
+        }
+
+        // --------------------------------------------------------
+        // Binary
+        // --------------------------------------------------------
+
+        std::string expression_node(
+            const BinaryExpr& binary)
+        {
+            return "(" +
+                   expression(
+                       expr_node(binary.left)
+                   ) +
+                   " " +
+                   binary_operator(binary.op) +
+                   " " +
+                   expression(
+                       expr_node(binary.right)
+                   ) +
+                   ")";
+        }
+
+        // --------------------------------------------------------
+        // Conditional
+        // --------------------------------------------------------
+
+        std::string expression_node(
+            const ConditionalExpr& conditional)
+        {
+            return "(" +
+                   expression(
+                       expr_node(conditional.condition)
+                   ) +
+                   " ? " +
+                   expression(
+                       expr_node(conditional.when_true)
+                   ) +
+                   " : " +
+                   expression(
+                       expr_node(conditional.when_false)
+                   ) +
+                   ")";
+        }
+
+        // --------------------------------------------------------
+        // Call
+        // --------------------------------------------------------
+
+        std::string expression_node(
+            const CallExpr& call)
+        {
+            std::string result =
+                expression(
+                    expr_node(call.callee)
+                );
+
+            result += "(";
+
+            for (size_t i = 0;
+                 i < call.args.size();
+                 ++i)
+            {
+                if (i != 0)
+                    result += ", ";
+
+                result += expression(
+                    expr_node(call.args[i])
+                );
+            }
+
+            result += ")";
+
+            return result;
+        }
+
+        std::string expression_node(
+            const VaArgExpr& va_arg)
+        {
+            return "va_arg(" +
+                expression(expr_node(va_arg.args)) +
+                ", " +
+                type(va_arg.type) +
+                ")";
+        }
+
+        // --------------------------------------------------------
+        // Index
+        // --------------------------------------------------------
+
+        std::string expression_node(
+            const IndexExpr& index)
+        {
+            return expression(
+                       expr_node(index.object)
+                   ) +
+                   "[" +
+                   expression(
+                       expr_node(index.index)
+                   ) +
+                   "]";
+        }
+
+        // --------------------------------------------------------
+        // Member
+        // --------------------------------------------------------
+
+        std::string expression_node(
+            const MemberExpr& member)
+        {
+            return expression(
+                       expr_node(member.object)
+                   ) +
+                   (member.arrow ? "->" : ".") +
+                   member.member;
+        }
+
+        // --------------------------------------------------------
+        // Make
+        // --------------------------------------------------------
+
+        std::string expression_node(
+            const MakeExpr& make)
+        {
+            std::string result =
+                type(make.type);
+
+            result += "(";
+
+            for (size_t i = 0;
+                 i < make.args.size();
+                 ++i)
+            {
+                if (i != 0)
+                    result += ", ";
+
+                result += expression(
+                    expr_node(make.args[i])
+                );
+            }
+
+            result += ")";
+
+            return result;
+        }
+
+        std::string expression_node(
+            const ArrayLiteralExpr& array)
+        {
+            std::string result =
+                "hc::array<" + type(array.element_type) + ", " +
+                std::to_string(array.elements.size()) + ">{";
+            for (size_t i = 0; i < array.elements.size(); ++i) {
+                if (i != 0)
+                    result += ", ";
+                result += expression(expr_node(array.elements[i]));
+            }
+            result += "}";
+            return result;
+        }
+
+        // ========================================================
+        // OPERATORS
+        // ========================================================
 
         static std::string unary_operator(TokenKind kind)
         {
@@ -732,4 +1225,5 @@ int main(int argc, char** argv) {
         }
     };
 }
+
 #endif

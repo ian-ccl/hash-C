@@ -7,13 +7,12 @@ module api {
     fn structs:test() int;
 }
 
-cstruct Point { //copyable
-    int x;
-    int y;
-};
-
 struct Secret { //non copyable
     int value;
+};
+
+enum A {
+    A:b
 };
 
 fn structs:test() int {

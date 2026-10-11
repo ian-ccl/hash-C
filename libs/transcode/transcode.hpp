@@ -226,6 +226,8 @@ namespace tc {
         return (MatchOptions::None | ... | args);
     }
 
+    bool is_commented(tc::StrView, size_t) noexcept;
+    bool is_commented(tc::StrView, tc::Position) noexcept;
 }
 
 std::ostream& operator<<(std::ostream& os, tc::Position p);

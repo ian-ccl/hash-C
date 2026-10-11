@@ -3,7 +3,7 @@ module api {
 }
 
 @template pair : T U <typeonly>
-cstruct Pair {
+cstruct concat(Pair, $T, $U) {
     $T first;
     $U second;
 };
@@ -12,8 +12,8 @@ cstruct Pair {
 @implement pair int uint
 
 @template make_pair : T U <typeonly>
-fn make_pair($T a, $U b) Pair {
-    return make Pair {a, b};
+fn concat_with(_ , make_pair , $T, $U)($T a, $U b) concat(Pair, $T, $U) {
+    return make concat(Pair, $T, $U) {a, b};
 }
 @templateend
 
@@ -21,10 +21,7 @@ fn make_pair($T a, $U b) Pair {
 
 
 fn templates:test() int {
-    Pair p;
-
-    p.first = 10;
-    p.second = 20;
+    Pair:int:uint p = make_pair_int_uint(10, 20);
 
     return p.first;
 }
